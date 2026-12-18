@@ -60,6 +60,8 @@
     <string name="save_action">Save</string>
     <string name="use_chatgpt">Use ChatGPT</string>
     <string name="type_task_option">Type a task…</string>
+    <string name="mode_voice">Voice</string>
+    <string name="mode_type">Type</string>
     <string name="listening_followup">Anything else?</string>
     <string name="listening_again">Still listening…</string>
     <string name="voice_no_speech">Didn’t hear anything. Tap Start to try again.</string>

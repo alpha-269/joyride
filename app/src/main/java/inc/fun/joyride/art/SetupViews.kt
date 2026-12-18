@@ -438,6 +438,26 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
     private var access: SkydiveAccessView? = null
     private val footer = LinearLayout(context)
     private val status = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
+    private var typeAction: (() -> Unit)? = null
+    private val voiceModeBtn = context.pill(context.getString(R.string.mode_voice), primary = true) { start() }.apply {
+        minimumHeight = context.dp(44)
+        textSize = 15f
+        setPadding(context.dp(20), context.dp(8), context.dp(20), context.dp(8))
+    }
+    private val typeModeBtn = context.pill(context.getString(R.string.mode_type), primary = false) { typeAction?.invoke() }.apply {
+        minimumHeight = context.dp(44)
+        textSize = 15f
+        setPadding(context.dp(20), context.dp(8), context.dp(20), context.dp(8))
+    }
+    private val modeRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        visibility = GONE
+        addView(voiceModeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        addView(typeModeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = context.dp(10)
+        })
+    }
     private val menu = ImageButton(context).apply {
         setImageResource(R.drawable.more)
         setBackgroundResource(R.drawable.more_background)
@@ -486,6 +506,7 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         addView(control, LayoutParams(size, size, Gravity.CENTER))
         status.setPadding(context.dp(20), 0, context.dp(20), 0)
         addView(status, MATCH_PARENT, WRAP_CONTENT)
+        addView(modeRow, MATCH_PARENT, WRAP_CONTENT)
         footer.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -509,8 +530,10 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
     // Keep the button centered unless the footer or a multi-line error would overlap it.
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         super.onMeasure(widthSpec, heightSpec)
+        val statusHeight = if (access == null && status.isShown) status.measuredHeight + context.dp(16) else 0
+        val modeHeight = if (access == null && modeRow.isShown) modeRow.measuredHeight + context.dp(12) else 0
         val required = (access?.measuredHeight ?: control.measuredHeight) +
-            (if (access == null) status.measuredHeight else 0) + footer.measuredHeight + context.dp(96)
+            statusHeight + modeHeight + footer.measuredHeight + context.dp(96)
         if (measuredHeight < required) super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(required, MeasureSpec.EXACTLY))
     }
 
@@ -523,14 +546,22 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
             it.offsetTopAndBottom(top - it.top)
             return
         }
-        val room = footer.top - status.measuredHeight - context.dp(32)
+        val statusHeight = if (status.isShown) status.measuredHeight + context.dp(16) else 0
+        val modeHeight = if (modeRow.isShown) modeRow.measuredHeight + context.dp(12) else 0
+        val room = footer.top - statusHeight - modeHeight - context.dp(32)
         control.offsetTopAndBottom(minOf(0, room - control.bottom))
-        status.offsetTopAndBottom(control.bottom + context.dp(16) - status.top)
+        val statusTop = control.bottom + context.dp(16)
+        status.offsetTopAndBottom(statusTop - status.top)
+        if (modeRow.isShown) {
+            val modeTop = if (status.isShown) statusTop + status.measuredHeight + context.dp(12) else statusTop
+            modeRow.offsetTopAndBottom(modeTop - modeRow.top)
+        }
     }
 
     fun showAccessDenied(signing: Boolean, finishing: Boolean, canResume: Boolean, error: String?, switch: () -> Unit) {
         control.visibility = GONE
         status.visibility = GONE
+        modeRow.visibility = GONE
         menu.visibility = if (signing) INVISIBLE else VISIBLE
         val panel = access ?: SkydiveAccessView(context, switch).also {
             access = it
@@ -539,7 +570,13 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         panel.show(signing, finishing, canResume, error)
     }
 
-    fun show(live: Boolean, pending: Boolean, message: String, addWidget: (() -> Unit)? = null) {
+    fun show(
+        live: Boolean,
+        pending: Boolean,
+        message: String,
+        addWidget: (() -> Unit)? = null,
+        onType: (() -> Unit)? = null,
+    ) {
         access?.let {
             removeView(it)
             access = null
@@ -551,6 +588,10 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         button.isEnabled = live || !pending
         button.isLongClickable = !live && !pending
         menu.visibility = if (live || pending) INVISIBLE else VISIBLE
+        typeAction = onType
+        modeRow.visibility = if (!live && !pending && onType != null) VISIBLE else GONE
+        voiceModeBtn.isEnabled = !live && !pending
+        typeModeBtn.isEnabled = !live && !pending
         if (addWidget != null && !live && !pending && message.isEmpty()) {
             status.setText(R.string.add_widget)
             status.setTextColor(0xff67b3ff.toInt())

@@ -203,7 +203,7 @@ internal class CustomAgentSession(
         return try {
             CustomApiClient.complete(config, body)
         } catch (e: CustomApiClient.ApiStatus) {
-            if (screenshot != null && CustomAgentProtocol.isUnsupportedVisionError(e.code, e.detail)) {
+            if (screenshot != null && CustomAgentProtocol.shouldRetryWithoutVision(e.code, e.detail)) {
                 visionSupported = false
                 main.post { if (!closed) owner.announce("Text UI mode") }
                 val textOnly = CustomAgentProtocol.buildChatRequest(

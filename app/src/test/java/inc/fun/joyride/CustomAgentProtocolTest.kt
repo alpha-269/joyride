@@ -144,6 +144,10 @@ class CustomAgentProtocolTest {
         assertTrue(CustomAgentProtocol.isUnsupportedVisionError(400, "Model does not support image_url input"))
         assertTrue(CustomAgentProtocol.isUnsupportedVisionError(422, "Invalid parameter: vision is not supported"))
         assertFalse(CustomAgentProtocol.isUnsupportedVisionError(401, "Invalid API key"))
+        assertTrue(CustomAgentProtocol.shouldRetryWithoutVision(503, "content safety screening is temporarily unavailable"))
+        assertTrue(CustomAgentProtocol.isTransientStatus(503))
+        assertTrue(CustomAgentProtocol.isTransientStatus(429))
+        assertFalse(CustomAgentProtocol.isTransientStatus(401))
     }
 
     @Test fun stopPhrasesDetectHandsFreeEndingsOnly() {

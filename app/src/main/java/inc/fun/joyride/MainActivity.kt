@@ -239,15 +239,24 @@ class MainActivity : ComponentActivity() {
                 if (!widgetStart && !live && !pendingStart && message.isEmpty() && visible.value === this) {
                     offerWidget = offerWidget || StartWidget.takeOffer(this, setup)
                 }
+                val customConfig = login.activeCustomConfigOrNull()
                 val customBanner = if (!live && !pendingStart && message.isEmpty() && controlsWait.deadline == 0L) {
-                    login.activeCustomConfigOrNull()?.summaryLabel()
+                    customConfig?.summaryLabel()
                 } else null
                 val status = when {
                     controlsWait.deadline != 0L -> getString(R.string.controls_wait)
                     message.isNotEmpty() -> message
                     else -> customBanner.orEmpty()
                 }
-                view.show(live, pendingStart, status, if (offerWidget) ::addWidget else null)
+                view.show(
+                    live = live,
+                    pending = pendingStart,
+                    message = status,
+                    addWidget = if (offerWidget) ::addWidget else null,
+                    onType = if (!live && !pendingStart && customConfig != null) {
+                        { askTaskAndStart(customConfig.summaryLabel()) }
+                    } else null,
+                )
             }
         }
     }

@@ -161,12 +161,24 @@ internal object CustomAgentProtocol {
         "all good", "i'm good", "im good", "thanks", "thank you", "no thanks", "no thank you",
     )
 
+    fun isTransientStatus(statusCode: Int): Boolean =
+        statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504
+
     fun isUnsupportedVisionError(statusCode: Int, errorBody: String): Boolean {
         if (statusCode != 400 && statusCode != 422) return false
         val low = errorBody.lowercase(Locale.ROOT)
         val mentionsImage = "image" in low || "vision" in low || "multimodal" in low || "image_url" in low
         val mentionsUnsupported = "support" in low || "invalid" in low || "unknown" in low || "cannot" in low || "only text" in low
         return mentionsImage && mentionsUnsupported
+    }
+
+    fun shouldRetryWithoutVision(statusCode: Int, errorBody: String): Boolean {
+        if (isUnsupportedVisionError(statusCode, errorBody)) return true
+        if (statusCode == 503) {
+            val low = errorBody.lowercase(Locale.ROOT)
+            return "safety" in low || "screening" in low || "image" in low
+        }
+        return false
     }
 
     fun parseAgentResponse(responseJson: String): ParsedResponse {

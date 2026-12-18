@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
 
@@ -114,22 +115,46 @@ internal object CustomApiClient {
     fun complete(config: CustomApiConfig, requestBody: JSONObject, timeoutMs: Int = 60_000): String {
         val clean = config.normalized()
         val bytes = requestBody.toString().toByteArray(StandardCharsets.UTF_8)
-        val conn = openConnection(CustomAgentProtocol.resolveCompletionsUrl(clean.baseUrl), clean, timeoutMs)
-        try {
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.outputStream.use { it.write(bytes) }
-            val code = conn.responseCode
-            if (code / 100 != 2) {
+        val url = CustomAgentProtocol.resolveCompletionsUrl(clean.baseUrl)
+        val backoffMs = longArrayOf(1200L, 2500L)
+        for (attempt in 0..backoffMs.size) {
+            val conn = openConnection(url, clean, timeoutMs)
+            try {
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(bytes) }
+                val code = conn.responseCode
+                if (code / 100 == 2) {
+                    return readBody(conn, error = false, limit = 1_048_576)
+                }
                 val errBody = readBody(conn, error = true, limit = 16384)
-                throw ApiStatus(code, extractErrorMessage(errBody).ifBlank { errBody.take(180) })
+                val detail = extractErrorMessage(errBody).ifBlank { errBody.take(180) }
+                if (CustomAgentProtocol.isTransientStatus(code) && attempt < backoffMs.size) {
+                    try {
+                        Thread.sleep(backoffMs[attempt])
+                    } catch (_: InterruptedException) {
+                        throw ApiStatus(code, detail)
+                    }
+                    continue
+                }
+                throw ApiStatus(code, detail)
+            } catch (e: SocketTimeoutException) {
+                if (attempt < backoffMs.size) {
+                    try {
+                        Thread.sleep(backoffMs[attempt])
+                    } catch (_: InterruptedException) {
+                        throw e
+                    }
+                    continue
+                }
+                throw e
+            } finally {
+                conn.disconnect()
             }
-            return readBody(conn, error = false, limit = 1_048_576)
-        } finally {
-            conn.disconnect()
         }
+        throw IOException("Request retries exhausted")
     }
 
     private fun extractErrorMessage(raw: String): String = runCatching {
