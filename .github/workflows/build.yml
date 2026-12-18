@@ -37,6 +37,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Android debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
       - name: Test, lint, and build APKs
         run: ./gradlew testDebugUnitTest lintRelease assembleDebug assembleRelease
 
