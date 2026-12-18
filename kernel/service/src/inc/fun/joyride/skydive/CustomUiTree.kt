@@ -5,8 +5,9 @@ import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.Locale
+import kotlin.math.abs
 
-/** Compact accessibility snapshot for OpenAI-compatible and OpenRouter agents. */
+/** Compact accessibility snapshot and direct AccessibilityNodeInfo click helpers. */
 internal object CustomUiTree {
     data class UiNode(
         val index: Int,
@@ -14,6 +15,7 @@ internal object CustomUiTree {
         val desc: String,
         val hint: String,
         val id: String,
+        val resourceId: String,
         val clickable: Boolean,
         val editable: Boolean,
         val scrollable: Boolean,
@@ -31,28 +33,61 @@ internal object CustomUiTree {
         val nodes: List<UiNode>,
     )
 
-    private const val MAX_NODES = 90
+    private const val MAX_NODES = 120
+    private const val MAX_SCAN = 450
     private const val MAX_LABEL_LEN = 120
 
+    private data class Candidate(
+        val order: Int,
+        val text: String,
+        val desc: String,
+        val hint: String,
+        val shortId: String,
+        val resourceId: String,
+        val clickable: Boolean,
+        val editable: Boolean,
+        val scrollable: Boolean,
+        val focused: Boolean,
+        val bounds: Rect,
+        val priority: Int,
+    )
+
     fun capture(ax: SkydiveWindows, screen: Rect): Snapshot {
+        val target = resolveActiveRoot(ax) ?: return Snapshot("", "", "(screen protected or unavailable)", emptyList())
+        return extractFromRoot(ax, target.first, target.second, screen)
+    }
+
+    /** Trigger Accessibility ACTION_CLICK / ACTION_LONG_CLICK on the live matching View if possible. */
+    fun performNodeClick(
+        ax: SkydiveWindows,
+        screen: Rect,
+        target: UiNode,
+        longClick: Boolean = false,
+    ): Boolean {
+        val (root, _) = resolveActiveRoot(ax) ?: return false
+        val live = findMatchingNode(root, screen, target) ?: return false
+        if (longClick && !live.isLongClickable) return false
+        if (!longClick && !live.isClickable) return false
+        val action = if (longClick) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        return live.performAction(action)
+    }
+
+    private fun resolveActiveRoot(ax: SkydiveWindows): Pair<AccessibilityNodeInfo, String>? {
         val allWindows = ax.windows
         val focused = allWindows.firstOrNull { it.isFocused }
         val root = focused?.root
         val pkg = root?.packageName?.toString().orEmpty()
-        if (focused == null || root == null || pkg == ax.packageName ||
-            !navigationAllowed(focused.type, pkg, root)
-        ) {
-            // Fall back to any allowed visible application window (e.g. during IME transition).
-            val fallback = allWindows.firstOrNull { w ->
-                val r = w.root ?: return@firstOrNull false
-                val p = r.packageName?.toString().orEmpty()
-                p != ax.packageName && navigationAllowed(w.type, p, r) &&
-                    w.type == AccessibilityWindowInfo.TYPE_APPLICATION
-            }
-            val fbRoot = fallback?.root ?: return Snapshot("", "", "(screen protected or unavailable)", emptyList())
-            return extractFromRoot(ax, fbRoot, fbRoot.packageName?.toString().orEmpty(), screen)
+        if (focused != null && root != null && pkg != ax.packageName && navigationAllowed(focused.type, pkg, root)) {
+            return root to pkg
         }
-        return extractFromRoot(ax, root, pkg, screen)
+        val fallback = allWindows.firstOrNull { w ->
+            val r = w.root ?: return@firstOrNull false
+            val p = r.packageName?.toString().orEmpty()
+            p != ax.packageName && navigationAllowed(w.type, p, r) &&
+                w.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        } ?: return null
+        val fbRoot = fallback.root ?: return null
+        return fbRoot to fbRoot.packageName?.toString().orEmpty()
     }
 
     private fun extractFromRoot(
@@ -61,8 +96,37 @@ internal object CustomUiTree {
         pkg: String,
         screen: Rect,
     ): Snapshot {
-        val nodes = mutableListOf<UiNode>()
-        walk(root, screen, nodes)
+        val scanned = mutableListOf<Candidate>()
+        walk(root, screen, scanned)
+
+        val kept = if (scanned.size <= MAX_NODES) {
+            scanned
+        } else {
+            // Prefer interactive/editable/bottom-composer controls over long scrolled text lists.
+            val topIds = scanned
+                .sortedWith(compareByDescending<Candidate> { it.priority }.thenBy { it.order })
+                .take(MAX_NODES)
+                .map { it.order }
+                .toHashSet()
+            scanned.filter { it.order in topIds }
+        }
+
+        val nodes = kept.mapIndexed { idx, c ->
+            UiNode(
+                index = idx + 1,
+                text = c.text,
+                desc = c.desc,
+                hint = c.hint,
+                id = c.shortId,
+                resourceId = c.resourceId,
+                clickable = c.clickable,
+                editable = c.editable,
+                scrollable = c.scrollable,
+                focused = c.focused,
+                bounds = c.bounds,
+            )
+        }
+
         val appLabel = runCatching {
             val info = ax.packageManager.getApplicationInfo(pkg, 0)
             ax.packageManager.getApplicationLabel(info).toString()
@@ -83,6 +147,8 @@ internal object CustomUiTree {
                 if (n.hint.isNotEmpty()) append(" hint=\"").append(escape(n.hint)).append('"')
                 if (n.id.isNotEmpty()) append(" id=").append(n.id)
                 append(" center=(").append(n.cx).append(',').append(n.cy).append(')')
+                append(" [").append(n.bounds.left).append(',').append(n.bounds.top)
+                    .append(',').append(n.bounds.right).append(',').append(n.bounds.bottom).append(']')
                 append('\n')
             }
         }.trimEnd()
@@ -95,8 +161,8 @@ internal object CustomUiTree {
         )
     }
 
-    private fun walk(node: AccessibilityNodeInfo, screen: Rect, out: MutableList<UiNode>) {
-        if (out.size >= MAX_NODES) return
+    private fun walk(node: AccessibilityNodeInfo, screen: Rect, out: MutableList<Candidate>) {
+        if (out.size >= MAX_SCAN) return
         if (!node.isVisibleToUser) return
 
         val rect = Rect()
@@ -119,27 +185,80 @@ internal object CustomUiTree {
             val keep = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() ||
                 editable || scrollable || (clickable && (shortId.isNotEmpty() || node.childCount == 0))
             if (keep) {
+                val isBottomBand = rect.bottom >= (screen.height() * 2) / 3
+                val priority = when {
+                    editable -> 5
+                    clickable && (desc.isNotEmpty() || hint.isNotEmpty() || shortId.isNotEmpty()) -> 4
+                    clickable -> 3
+                    isBottomBand -> 2
+                    desc.isNotEmpty() || hint.isNotEmpty() -> 2
+                    scrollable -> 1
+                    else -> 0
+                }
                 out.add(
-                    UiNode(
-                        index = out.size + 1,
+                    Candidate(
+                        order = out.size,
                         text = text,
                         desc = desc,
                         hint = hint,
-                        id = shortId,
+                        shortId = shortId,
+                        resourceId = fullId,
                         clickable = clickable,
                         editable = editable,
                         scrollable = scrollable,
                         focused = focused,
                         bounds = rect,
+                        priority = priority,
                     ),
                 )
             }
         }
 
         for (i in 0 until node.childCount) {
-            if (out.size >= MAX_NODES) break
+            if (out.size >= MAX_SCAN) break
             node.getChild(i)?.let { walk(it, screen, out) }
         }
+    }
+
+    private fun findMatchingNode(
+        root: AccessibilityNodeInfo,
+        screen: Rect,
+        target: UiNode,
+    ): AccessibilityNodeInfo? {
+        val exact = mutableListOf<AccessibilityNodeInfo>()
+        val loose = mutableListOf<AccessibilityNodeInfo>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < MAX_SCAN * 2) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.intersect(screen) && rect.width() > 0 && rect.height() > 0) {
+                val rid = node.viewIdResourceName.orEmpty()
+                val text = if (node.isShowingHintText) "" else cleanText(node.text?.toString())
+                val desc = cleanText(node.contentDescription?.toString())
+                val sameIdentity = (target.resourceId.isEmpty() || rid == target.resourceId) &&
+                    desc == target.desc && text == target.text && node.isClickable == target.clickable
+                if (rect == target.bounds && sameIdentity) {
+                    exact.add(node)
+                } else if (
+                    node.isClickable == target.clickable &&
+                    (target.desc.isNotEmpty() && desc == target.desc ||
+                        target.resourceId.isNotEmpty() && rid == target.resourceId) &&
+                    abs(rect.centerX() - target.cx) <= 24 &&
+                    abs(rect.centerY() - target.cy) <= 24
+                ) {
+                    loose.add(node)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let(queue::addLast)
+            }
+        }
+        return exact.firstOrNull() ?: loose.firstOrNull()
     }
 
     fun resolveLaunchPackage(pm: PackageManager, query: String): String? {

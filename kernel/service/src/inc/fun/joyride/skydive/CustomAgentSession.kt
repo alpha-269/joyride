@@ -13,9 +13,11 @@ import inc.`fun`.joyride.skydive.CustomAgentProtocol.TurnRecord
 import inc.`fun`.joyride.skydive.CustomVoiceBridge.ListenResult
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
-/** Runs a voice-first (or typed) OpenAI-compatible / OpenRouter thinking UI control loop. */
+/** Runs a voice-first (or typed) OpenAI-compatible / OpenRouter thinking UI control loop with interrupt support. */
 internal class CustomAgentSession(
     private val owner: SkydiveForeground,
     private val ax: SkydiveWindows,
@@ -33,6 +35,9 @@ internal class CustomAgentSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var grabber: CustomScreenGrabber? = null
     private val voice = CustomVoiceBridge(owner, speakReplies = config.ttsEnabled)
+    private val activeConnection = AtomicReference<HttpURLConnection?>()
+    @Volatile private var activeTaskJob: Job? = null
+    @Volatile private var taskInterrupted = false
     @Volatile private var closed = false
     @Volatile private var visionSupported = config.visionEnabled
 
@@ -58,8 +63,10 @@ internal class CustomAgentSession(
                     withContext(Dispatchers.Main) {
                         if (!closed) owner.announce("Thinking...")
                     }
-                    val summary = runTaskLoop(initialTask, mutableListOf())
-                    if (summary != null && !closed) {
+                    val summary = runInterruptibleTask(initialTask, mutableListOf())
+                    if (taskInterrupted && !closed) {
+                        finish(reason = null, pillMessage = "Interrupted")
+                    } else if (summary != null && !closed) {
                         withContext(Dispatchers.Main) { if (!closed) owner.announce(summary) }
                         voice.speakAndAwait(summary)
                         finish(reason = null, pillMessage = summary)
@@ -80,6 +87,41 @@ internal class CustomAgentSession(
                 finish(e.message?.take(120) ?: "Custom agent failed")
             }
         }
+    }
+
+    /** Cancel current step/speech without closing the voice session (in voice mode). */
+    fun interrupt() {
+        if (closed) return
+        taskInterrupted = true
+        voice.stopSpeaking()
+        activeTaskJob?.cancel()
+        val conn = activeConnection.getAndSet(null)
+        if (conn != null) {
+            scope.launch { runCatching { conn.disconnect() } }
+        }
+        main.post {
+            if (!closed) owner.announce("Interrupted")
+        }
+    }
+
+    private suspend fun runInterruptibleTask(task: String, history: MutableList<TurnRecord>): String? {
+        taskInterrupted = false
+        var summary: String? = null
+        var failure: Throwable? = null
+        val job = scope.launch {
+            try {
+                summary = runTaskLoop(task, history)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }
+        activeTaskJob = job
+        job.join()
+        activeTaskJob = null
+        failure?.let { throw it }
+        return summary
     }
 
     private suspend fun runVoiceConversation() {
@@ -113,7 +155,13 @@ internal class CustomAgentSession(
                             owner.announce("\"$userSpeech\" · Thinking...")
                         }
                     }
-                    val doneMessage = runTaskLoop(userSpeech, history) ?: return
+                    val doneMessage = runInterruptibleTask(userSpeech, history)
+                    if (taskInterrupted && !closed) {
+                        history.add(TurnRecord("""{"action":"interrupted"}""", "User interrupted this step"))
+                        delay(150)
+                        continue
+                    }
+                    if (doneMessage == null) return
                     lastAnswer = doneMessage
                     withContext(Dispatchers.Main) {
                         if (!closed) owner.announce(doneMessage)
@@ -156,15 +204,15 @@ internal class CustomAgentSession(
     private suspend fun runTaskLoop(task: String, history: MutableList<TurnRecord>): String? {
         delay(250)
         for (step in 1..MAX_STEPS) {
-            if (closed) return null
+            if (closed || taskInterrupted) return null
             val snapshot = captureUiOnMain()
             val screenshot = if (visionSupported) grabber?.captureJpegBase64() else null
             val responseJson = requestWithVisionFallback(task, snapshot, screenshot, history, step)
             val parsed = CustomAgentProtocol.parseAgentResponse(responseJson)
-            if (closed) return null
+            if (closed || taskInterrupted) return null
 
             parsed.action.say?.let { msg ->
-                withContext(Dispatchers.Main) { if (!closed) owner.announce(msg) }
+                withContext(Dispatchers.Main) { if (!closed && !taskInterrupted) owner.announce(msg) }
                 if (parsed.action !is AgentAction.Done) voice.speakQueued(msg)
             }
 
@@ -180,7 +228,7 @@ internal class CustomAgentSession(
         return "Reached $MAX_STEPS step limit"
     }
 
-    private fun requestWithVisionFallback(
+    private suspend fun requestWithVisionFallback(
         task: String,
         snapshot: CustomUiTree.Snapshot,
         screenshot: String?,
@@ -201,9 +249,9 @@ internal class CustomAgentSession(
             maxSteps = MAX_STEPS,
         )
         return try {
-            CustomApiClient.complete(config, body)
+            CustomApiClient.complete(config, body, activeConnection = activeConnection)
         } catch (e: CustomApiClient.ApiStatus) {
-            if (screenshot != null && CustomAgentProtocol.shouldRetryWithoutVision(e.code, e.detail)) {
+            if (screenshot != null && !taskInterrupted && CustomAgentProtocol.shouldRetryWithoutVision(e.code, e.detail)) {
                 visionSupported = false
                 main.post { if (!closed) owner.announce("Text UI mode") }
                 val textOnly = CustomAgentProtocol.buildChatRequest(
@@ -219,7 +267,7 @@ internal class CustomAgentSession(
                     stepIndex = step,
                     maxSteps = MAX_STEPS,
                 )
-                CustomApiClient.complete(config, textOnly)
+                CustomApiClient.complete(config, textOnly, activeConnection = activeConnection)
             } else {
                 throw e
             }
@@ -235,18 +283,8 @@ internal class CustomAgentSession(
     }
 
     private suspend fun executeAction(action: AgentAction, snapshot: CustomUiTree.Snapshot): String = when (action) {
-        is AgentAction.Tap -> {
-            val (x, y) = resolvePoint(action.node, action.x, action.y, snapshot)
-                ?: return "Error: node ${action.node} not found on current screen"
-            val ok = dispatchGesture("click", JSONObject().put("x", x).put("y", y))
-            if (ok) "Tapped ($x,$y)" else "Tap at ($x,$y) rejected"
-        }
-        is AgentAction.LongPress -> {
-            val (x, y) = resolvePoint(action.node, action.x, action.y, snapshot)
-                ?: return "Error: node ${action.node} not found on current screen"
-            val ok = dispatchGesture("click", JSONObject().put("x", x).put("y", y).put("mouse_button", "right"))
-            if (ok) "Long-pressed ($x,$y)" else "Long-press rejected"
-        }
+        is AgentAction.Tap -> tapTarget(action.node, action.x, action.y, snapshot, longClick = false)
+        is AgentAction.LongPress -> tapTarget(action.node, action.x, action.y, snapshot, longClick = true)
         is AgentAction.Swipe -> {
             val (x1, y1, x2, y2) = resolveSwipe(action)
             val ok = dispatchGesture(
@@ -257,9 +295,15 @@ internal class CustomAgentSession(
         }
         is AgentAction.TypeText -> {
             if (action.node != null) {
-                val (x, y) = resolvePoint(action.node, null, null, snapshot)
+                val targetNode = snapshot.nodes.firstOrNull { it.index == action.node }
                     ?: return "Error: node ${action.node} not found"
-                dispatchGesture("click", JSONObject().put("x", x).put("y", y))
+                val focusedByA11y = onMain {
+                    owner.pointCursor(targetNode.cx.toFloat(), targetNode.cy.toFloat(), press = true)
+                    CustomUiTree.performNodeClick(ax, screen, targetNode, longClick = false)
+                }
+                if (!focusedByA11y) {
+                    dispatchGesture("click", JSONObject().put("x", targetNode.cx).put("y", targetNode.cy))
+                }
                 delay(280)
             }
             val ok = onMain {
@@ -314,6 +358,37 @@ internal class CustomAgentSession(
             "Waited ${action.ms}ms"
         }
         is AgentAction.Done -> "Done"
+    }
+
+    private suspend fun tapTarget(
+        nodeIdx: Int?,
+        x: Int?,
+        y: Int?,
+        snapshot: CustomUiTree.Snapshot,
+        longClick: Boolean,
+    ): String {
+        val node = if (nodeIdx != null) snapshot.nodes.firstOrNull { it.index == nodeIdx }
+            ?: return "Error: node $nodeIdx not found on current screen" else null
+
+        if (node != null) {
+            // Trigger View.performClick() via Accessibility so wide containers with off-center icons (e.g. Telegram Send) still activate.
+            val acted = onMain {
+                owner.pointCursor(node.cx.toFloat(), node.cy.toFloat(), press = true)
+                CustomUiTree.performNodeClick(ax, screen, node, longClick = longClick)
+            }
+            if (acted) return if (longClick) "Long-clicked node ${node.index}" else "Clicked node ${node.index}"
+        }
+
+        val (px, py) = resolvePoint(nodeIdx, x, y, snapshot)
+            ?: return "Error: target missing coordinates"
+        val payload = JSONObject().put("x", px).put("y", py)
+        if (longClick) payload.put("mouse_button", "right")
+        val ok = dispatchGesture("click", payload)
+        return if (ok) {
+            if (longClick) "Long-pressed ($px,$py)" else "Tapped ($px,$py)"
+        } else {
+            if (longClick) "Long-press at ($px,$py) rejected" else "Tap at ($px,$py) rejected"
+        }
     }
 
     private fun resolvePoint(nodeIdx: Int?, x: Int?, y: Int?, snapshot: CustomUiTree.Snapshot): Pair<Int, Int>? {
@@ -379,7 +454,11 @@ internal class CustomAgentSession(
 
     override fun close() {
         closed = true
+        activeTaskJob?.cancel()
         scope.cancel()
+        activeConnection.getAndSet(null)?.let { conn ->
+            Thread { runCatching { conn.disconnect() } }.start()
+        }
         voice.close()
         grabber?.close()
         grabber = null

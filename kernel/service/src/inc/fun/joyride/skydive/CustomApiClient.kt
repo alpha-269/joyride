@@ -7,6 +7,7 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicReference
 
 /** HTTP client for OpenAI-compatible and OpenRouter chat completions. Never logs API keys. */
 internal object CustomApiClient {
@@ -112,13 +113,19 @@ internal object CustomApiClient {
         }
     }
 
-    fun complete(config: CustomApiConfig, requestBody: JSONObject, timeoutMs: Int = 60_000): String {
+    fun complete(
+        config: CustomApiConfig,
+        requestBody: JSONObject,
+        timeoutMs: Int = 60_000,
+        activeConnection: AtomicReference<HttpURLConnection?>? = null,
+    ): String {
         val clean = config.normalized()
         val bytes = requestBody.toString().toByteArray(StandardCharsets.UTF_8)
         val url = CustomAgentProtocol.resolveCompletionsUrl(clean.baseUrl)
         val backoffMs = longArrayOf(1200L, 2500L)
         for (attempt in 0..backoffMs.size) {
             val conn = openConnection(url, clean, timeoutMs)
+            activeConnection?.set(conn)
             try {
                 conn.requestMethod = "POST"
                 conn.doOutput = true
@@ -151,6 +158,7 @@ internal object CustomApiClient {
                 }
                 throw e
             } finally {
+                activeConnection?.compareAndSet(conn, null)
                 conn.disconnect()
             }
         }

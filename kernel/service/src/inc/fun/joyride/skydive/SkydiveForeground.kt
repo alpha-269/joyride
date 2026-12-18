@@ -79,6 +79,10 @@ class SkydiveForeground : android.app.Service() {
             StartWidget.refresh(this)
             check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
             val customConfig = ChatLogin(this).activeCustomConfigOrNull()
+            controls?.setSessionControls(
+                onInterrupt = if (customConfig != null) { { customSession?.interrupt() } } else null,
+                onStop = { end() },
+            )
             if (customConfig != null) {
                 customSession = CustomAgentSession(this, ax, task, projection, screen, captureSize(), customConfig)
                     .also { it.start() }
@@ -188,6 +192,10 @@ class SkydiveForeground : android.app.Service() {
 
     fun announce(text: String) {
         controls?.announce(text)
+    }
+
+    fun pointCursor(x: Float, y: Float, press: Boolean) {
+        controls?.point(x, y, press)
     }
 
     fun dispatchScreenGesture(method: String, p: JSONObject, done: (Boolean) -> Unit) {

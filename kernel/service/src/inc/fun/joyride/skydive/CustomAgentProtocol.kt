@@ -104,7 +104,7 @@ internal object CustomAgentProtocol {
         val stateText = buildString {
             appendLine("Task: $task")
             appendLine("Step: $stepIndex / $maxSteps")
-            appendLine("Screen: ${screenWidth}x${screenHeight}px")
+            appendLine("Screen: ${screenWidth}x${screenHeight}px (all coordinates and bounds use this pixel scale; screenshot may be scaled)")
             appendLine("Foreground: ${foregroundApp.ifBlank { foregroundPackage }} ($foregroundPackage)")
             appendLine("Visible UI nodes:")
             append(compactUiTree.ifBlank { "(none)" })
@@ -366,7 +366,7 @@ Available actions:
 
 Rules:
 - Prefer "launch_app" with an app name (e.g. "Settings") instead of guessing package IDs.
-- Prefer "node" index from Visible UI nodes when available so taps hit exact centers.
+- ALWAYS prefer "node": <index> over raw x,y when the element appears in Visible UI nodes (especially buttons like Send whose icon is off-center inside a wide box).
 - Swipe "up" scrolls down through lists/feeds; swipe "down" scrolls toward the top.
 - Keep "say" short (under 50 characters).
 - Never enter passwords or bypass confirmation prompts; if user confirmation/input is needed or task is complete, return "done".

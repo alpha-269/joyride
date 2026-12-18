@@ -74,6 +74,12 @@ internal class CustomVoiceBridge(
         }
     }
 
+    fun stopSpeaking() {
+        utterances.values.forEach { it.complete(Unit) }
+        utterances.clear()
+        runOnMain { runCatching { tts?.stop() } }
+    }
+
     fun speakQueued(text: String) {
         if (!speakReplies || !ttsOk || closed.get() || text.isBlank()) return
         runOnMain {
