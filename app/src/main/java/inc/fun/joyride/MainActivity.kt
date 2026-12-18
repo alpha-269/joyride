@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.view.*
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.animation.DecelerateInterpolator
@@ -67,6 +68,8 @@ class MainActivity : ComponentActivity() {
     private var pendingStart = false
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
+    private var pendingTask = ""
+    private var speechTarget: EditText? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -87,8 +90,10 @@ class MainActivity : ComponentActivity() {
         unwrapped = state?.getBoolean("unwrapped") == true
         awaitingLogin = state?.getBoolean("awaitingLogin") ?: signing
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
-        pendingStart = state?.getBoolean("pendingStart") == true
+        pendingTask = state?.getString("pendingTask").orEmpty()
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
+        pendingStart = state?.getBoolean("pendingStart") == true &&
+            (!login.usingCustomApi || controlsWait.deadline != 0L || pendingTask.isNotBlank())
         accessDenied = state?.getBoolean("accessDenied") == true
         widgetStart = state?.getBoolean("widgetStart") ?: isWidgetStart(intent)
         val saved = state?.getString("page")?.let(Page::valueOf)
@@ -111,6 +116,7 @@ class MainActivity : ComponentActivity() {
         out.putBoolean("accessDenied", accessDenied)
         out.putBoolean("widgetStart", widgetStart)
         out.putBoolean("pendingStart", pendingStart)
+        out.putString("pendingTask", pendingTask)
         out.putLong("controlsDeadline", controlsWait.deadline)
     }
 
@@ -192,12 +198,15 @@ class MainActivity : ComponentActivity() {
         when (val view = current) {
             is SetupView -> if (page == Page.SIGN_IN) {
                 val title = "I'm powered by ChatGPT"
+                val customLabel = getString(R.string.custom_api_button)
                 if (finishingLogin) view.show(title, getString(R.string.sharing_notice), "Finishing sign-in…", busy = true)
                 else if (signing) view.show(title, "Finish sign-in in your browser, then return here.",
                     if (browserUrl == null) "Opening sign-in…" else "Continue sign-in", busy = browserUrl == null)
                 else view.show(title,
                     signInError ?: getString(R.string.sharing_notice),
-                    if (login.signedIn) "Continue" else "Sign in with ChatGPT")
+                    if (login.hasChatGptSession && !login.usingCustomApi) "Continue" else "Sign in with ChatGPT",
+                    secondaryButton = customLabel,
+                    onSecondary = ::openCustomApiSetup)
             } else {
                 val title = "I can use any app you ask me to"
                 val controls = getString(R.string.controls_name)
@@ -231,7 +240,14 @@ class MainActivity : ComponentActivity() {
                 if (!widgetStart && !live && !pendingStart && message.isEmpty() && visible.value === this) {
                     offerWidget = offerWidget || StartWidget.takeOffer(this, setup)
                 }
-                val status = if (controlsWait.deadline != 0L) getString(R.string.controls_wait) else message
+                val customBanner = if (!live && !pendingStart && message.isEmpty() && controlsWait.deadline == 0L) {
+                    login.activeCustomConfigOrNull()?.summaryLabel()
+                } else null
+                val status = when {
+                    controlsWait.deadline != 0L -> getString(R.string.controls_wait)
+                    message.isNotEmpty() -> message
+                    else -> customBanner.orEmpty()
+                }
                 view.show(live, pendingStart, status, if (offerWidget) ::addWidget else null)
             }
         }
@@ -263,7 +279,10 @@ class MainActivity : ComponentActivity() {
 
     private fun signIn() {
         val switching = page == Page.HOME && accessDenied
-        if (!switching && login.signedIn) return show(Page.ACCESS)
+        if (!switching && login.hasChatGptSession) {
+            login.useChatGptMode()
+            return show(Page.ACCESS)
+        }
         awaitingLogin = true
         if (signing) {
             try {
@@ -397,6 +416,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openCustomApiSetup() {
+        if (live || pendingStart || signing) return
+        dialog?.dismiss()
+        dialog = CustomApiDialog.showConfigDialog(
+            context = this,
+            initial = login.loadCustomConfig(),
+            showUseChatGpt = login.usingCustomApi || login.hasChatGptSession,
+            onSaved = { config ->
+                login.saveCustomConfig(config)
+                accessDenied = false
+                awaitingLogin = false
+                signInError = null
+                message = ""
+                if (page == Page.SIGN_IN) show(Page.ACCESS) else refresh()
+            },
+            onUseChatGpt = {
+                login.useChatGptMode()
+                accessDenied = false
+                message = ""
+                if (!login.signedIn) show(Page.SIGN_IN) else refresh()
+            },
+        )
+    }
+
     private fun options(anchor: View) {
         if (live || pendingStart || signing || popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
@@ -406,6 +449,10 @@ class MainActivity : ComponentActivity() {
         }
         options.menu.add(R.string.add_tile).setOnMenuItemClickListener {
             addTile()
+            true
+        }
+        options.menu.add(R.string.custom_api_option).setOnMenuItemClickListener {
+            openCustomApiSetup()
             true
         }
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -418,6 +465,7 @@ class MainActivity : ComponentActivity() {
         options.menu.add(R.string.sign_out).setOnMenuItemClickListener {
             accessDenied = false
             awaitingLogin = false
+            pendingTask = ""
             login.signOut()
             setup.edit().remove("finished").apply()
             message = ""
@@ -440,9 +488,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVoicePermissions() {
+        val customConfig = login.activeCustomConfigOrNull()
+        if (customConfig != null) {
+            if (pendingTask.isNotBlank()) {
+                share()
+            } else {
+                askTaskAndShare(customConfig.summaryLabel())
+            }
+            return
+        }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
         else share()
+    }
+
+    private fun askTaskAndShare(configSummary: String) {
+        dialog?.dismiss()
+        val (promptDialog, input) = CustomApiDialog.showTaskPromptDialog(
+            context = this,
+            configSummary = configSummary,
+            onStartSpeech = { targetInput ->
+                speechTarget = targetInput
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.ask_joy_title))
+                runCatching { startActivityForResult(intent, SPEECH) }
+            },
+            onSubmit = { task ->
+                pendingTask = task
+                share()
+            },
+            onCancel = {
+                pendingStart = false
+                pendingTask = ""
+                refresh()
+            },
+        )
+        dialog = promptDialog
+        speechTarget = input
     }
 
     private fun share() {
@@ -468,12 +551,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         super.onActivityResult(code, result, data)
+        if (code == SPEECH) {
+            if (result == RESULT_OK) {
+                val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
+                if (spoken.isNotBlank()) {
+                    speechTarget?.apply {
+                        setText(spoken)
+                        setSelection(spoken.length)
+                    }
+                }
+            }
+            return
+        }
         if (code != SCREEN || !pendingStart) return
         pendingStart = false
+        val task = pendingTask
+        pendingTask = ""
         if (result == RESULT_OK && data != null && login.signedIn && !live) {
             if (!connected) message = getString(R.string.controls_timeout)
+            else if (login.usingCustomApi && task.isBlank()) message = "Enter a task to start."
             else startForegroundService(Intent(this, SkydiveForeground::class.java)
-                .putExtra("projection", data).putExtra("task", ""))
+                .putExtra("projection", data).putExtra("task", task))
         }
         refresh()
     }
@@ -510,6 +608,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         dialog?.dismiss()
+        speechTarget = null
         super.onDestroy()
     }
 
@@ -521,6 +620,7 @@ class MainActivity : ComponentActivity() {
 
         private const val MICROPHONE = 1
         private const val SCREEN = 2
+        private const val SPEECH = 3
         private val visible = MutableStateFlow<MainActivity?>(null)
         private val loginScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("ChatGPT sign-in"))
         private const val RETURN_TIMEOUT_MS = 180_000L

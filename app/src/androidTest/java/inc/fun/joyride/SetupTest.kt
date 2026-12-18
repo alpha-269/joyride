@@ -141,9 +141,10 @@ class SetupTest {
             scenario.awaitText("I'm powered by ChatGPT")
             scenario.awaitText("While in use, Joyride shares microphone and screen input with ChatGPT.")
             scenario.awaitText("Sign in with ChatGPT")
+            scenario.awaitText("Use Custom API / OpenRouter")
             scenario.onActivity { a ->
                 val signIn = a.controls().filterIsInstance<SetupView>().single()
-                assertEquals(1, signIn.descendants().filterIsInstance<Button>().count { it.isShown })
+                assertEquals(2, signIn.descendants().filterIsInstance<Button>().count { it.isShown })
                 a.controls().single { it.contentDescription == "Back" }.performClick()
                 assertTrue(a.button("Next").isShown)
             }
@@ -208,7 +209,7 @@ class SetupTest {
                     val list = WindowInspector.getGlobalWindowViews().asSequence()
                         .flatMap { it.descendants() }.filterIsInstance<ListView>().single { it.isShown }
                     val labels = (0 until list.count).map { (list.getItemAtPosition(it) as MenuItem).title }
-                    assertEquals(listOf("Add Widget to Home", "Add to Quick Settings", "Replay setup", "Sign out"), labels)
+                    assertEquals(listOf("Add Widget to Home", "Add to Quick Settings", "Custom API & Model", "Replay setup", "Sign out"), labels)
                     val anchor = a.controls().single { it.contentDescription == "More options" }
                     val buttonPosition = IntArray(2).also(anchor::getLocationOnScreen)
                     val menuPosition = IntArray(2).also(list::getLocationOnScreen)

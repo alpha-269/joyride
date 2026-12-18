@@ -44,4 +44,22 @@
     <string name="return_to_finish">Return to Joyride to finish signing in. You can close this tab.</string>
     <string name="login_cancelled">Sign-in didn’t complete. Return to Joyride to try again.</string>
     <string name="pill_timeout">Max session length hit</string>
+    <string name="custom_api_option">Custom API &amp; Model</string>
+    <string name="custom_api_button">Use Custom API / OpenRouter</string>
+    <string name="custom_api_title">Custom API &amp; OpenRouter</string>
+    <string name="presets_label">Quick presets</string>
+    <string name="base_url_label">Base URL</string>
+    <string name="api_key_label">API Key</string>
+    <string name="model_slug_label">Model slug</string>
+    <string name="openrouter_thinking">Thinking (OpenRouter reasoning)</string>
+    <string name="vision_toggle">Send screenshots (Vision)</string>
+    <string name="vision_hint">Keep off for text-only models; UI tree is always sent.</string>
+    <string name="test_connection">Test connection</string>
+    <string name="testing_connection">Testing connection…</string>
+    <string name="save_action">Save</string>
+    <string name="use_chatgpt">Use ChatGPT</string>
+    <string name="ask_joy_title">Ask Joy</string>
+    <string name="ask_joy_hint">What should Joy do on your phone?</string>
+    <string name="run_task">Run</string>
+    <string name="voice_input">Voice</string>
 </resources>

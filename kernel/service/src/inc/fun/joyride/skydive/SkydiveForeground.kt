@@ -10,6 +10,7 @@ import android.os.*
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
+import inc.`fun`.joyride.ChatLogin
 import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.R
 import inc.`fun`.joyride.StartWidget
@@ -35,6 +36,7 @@ class SkydiveForeground : android.app.Service() {
     private var controls: SkydiveOverlays? = null
     private var gesture: SkydiveGesture? = null
     private var peer: SkydivePeer? = null
+    private var customSession: CustomAgentSession? = null
     private var target: SkydiveWindows.Target? = null
     private var serial = 0L
     private var w = 0
@@ -76,7 +78,13 @@ class SkydiveForeground : android.app.Service() {
             MainActivity.update(getString(R.string.connecting))
             StartWidget.refresh(this)
             check(ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
-            peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
+            val customConfig = ChatLogin(this).activeCustomConfigOrNull()
+            if (customConfig != null) {
+                customSession = CustomAgentSession(this, ax, task, projection, screen, captureSize(), customConfig)
+                    .also { it.start() }
+            } else {
+                peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
+            }
             main.postDelayed(deadline, handshake.toLong())
             main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
                 transport.getLong("skydiveCallMs"))
@@ -112,7 +120,9 @@ class SkydiveForeground : android.app.Service() {
             screen.set(bounds)
             w = 0
             h = 0
-            peer?.resize(captureSize())
+            val nextSize = captureSize()
+            peer?.resize(nextSize)
+            customSession?.resize(nextSize)
         }
         controls?.targetChanged(next != null)
         target = next
@@ -176,7 +186,22 @@ class SkydiveForeground : android.app.Service() {
         } catch (_: Exception) { done(false) }
     }
 
-    fun end(reason: String? = null, timedOut: Boolean = false, accessDenied: Boolean = false) {
+    fun announce(text: String) {
+        controls?.announce(text)
+    }
+
+    fun dispatchScreenGesture(method: String, p: JSONObject, done: (Boolean) -> Unit) {
+        if (active !== this) return done(false)
+        controls?.dismissGreeting()
+        gesture?.apply(method, p, screen.width(), screen.height(), done) ?: done(false)
+    }
+
+    fun end(
+        reason: String? = null,
+        timedOut: Boolean = false,
+        accessDenied: Boolean = false,
+        pillMessage: String? = null,
+    ) {
         if (active !== this) return
         current.value = null
         ax.clearBinding()
@@ -185,15 +210,18 @@ class SkydiveForeground : android.app.Service() {
         gesture?.cancel()
         unregisterReceiver(locked)
         peer?.close()
+        customSession?.close()
+        customSession = null
+        val displayPillText = pillMessage ?: if (timedOut) reason else null
         val pillShown = try {
-            timedOut && reason != null && controls?.showEndPill(reason) == true
+            displayPillText != null && controls?.showEndPill(displayPillText) == true
         } catch (e: RuntimeException) {
             Log.w("Joyride", "Could not show timeout message", e)
             false
         }
         if (!pillShown) controls?.close()
         StartWidget.refresh(this)
-        if (reason == null && count > 0) StartWidget.sessionCompleted(this)
+        if (reason == null && (count > 0 || pillMessage != null)) StartWidget.sessionCompleted(this)
         if (accessDenied) {
             MainActivity.skydiveDenied()
             // We sent the user home for startup. Don't interrupt another app
@@ -205,8 +233,8 @@ class SkydiveForeground : android.app.Service() {
                     ax.startActivity(Intent(ax, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             }.onFailure { Log.w("Joyride", "Could not return to Joyride") }
-        } else MainActivity.update(reason.orEmpty())
-        val message = reason ?: "Session ended"
+        } else MainActivity.update(pillMessage ?: reason.orEmpty())
+        val message = pillMessage ?: reason ?: "Session ended"
         if (reason != null && !pillShown && !accessDenied) Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
         Log.i("Joyride", "$message · $count usable frames · peak $peak in one second")
         stopForeground(STOP_FOREGROUND_REMOVE)

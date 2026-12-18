@@ -5,6 +5,7 @@ import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties.*
 import android.util.Base64
+import inc.`fun`.joyride.skydive.CustomApiConfig
 import org.json.JSONObject
 import java.net.*
 import java.security.*
@@ -18,7 +19,12 @@ class ChatLogin(context: Context) {
         // Finish before Android's three-minute shortService limit, including the last socket read.
         private const val CALLBACK_TIMEOUT_MS = 170_000L
         const val RETURN_SCHEME = "inc.fun.joyride.signin"
+        private const val KEY_SESSION = "session"
+        private const val KEY_MODE = "provider_mode"
+        private const val KEY_CUSTOM = "custom_config"
     }
+
+    enum class ProviderMode { CHATGPT, CUSTOM }
 
     private val returnMessage = context.getString(R.string.return_to_finish)
     private val declinedMessage = context.getString(R.string.login_cancelled)
@@ -27,7 +33,13 @@ class ChatLogin(context: Context) {
     private val issuer = "https://auth.openai.com"
     private val callback = "http://127.0.0.1:1455/auth/callback"
     private val alias = "joyride.login"
-    val signedIn get() = store.contains("session")
+    val providerMode: ProviderMode
+        get() = if (store.getString(KEY_MODE, ProviderMode.CHATGPT.name) == ProviderMode.CUSTOM.name)
+            ProviderMode.CUSTOM else ProviderMode.CHATGPT
+    val usingCustomApi: Boolean get() = providerMode == ProviderMode.CUSTOM && loadCustomConfig()?.isComplete() == true
+    val hasChatGptSession: Boolean get() = store.contains(KEY_SESSION)
+    val signedIn: Boolean
+        get() = if (providerMode == ProviderMode.CUSTOM) loadCustomConfig()?.isComplete() == true else hasChatGptSession
 
     private fun key(): Key {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -38,9 +50,46 @@ class ChatLogin(context: Context) {
         }
     }
 
+    private fun seal(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val bytes = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    private fun open(encoded: String): String? = runCatching {
+        val data = Base64.decode(encoded, Base64.NO_WRAP)
+        if (data.size <= 12) return null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOf(12)))
+        String(cipher.doFinal(data, 12, data.size - 12), Charsets.UTF_8)
+    }.getOrNull()
+
+    fun saveCustomConfig(config: CustomApiConfig) {
+        val clean = config.normalized()
+        require(clean.isComplete()) { "Base URL, API key, and model slug are required." }
+        check(store.edit()
+            .putString(KEY_CUSTOM, seal(clean.toJson().toString()))
+            .putString(KEY_MODE, ProviderMode.CUSTOM.name)
+            .commit())
+    }
+
+    fun loadCustomConfig(): CustomApiConfig? {
+        val encoded = store.getString(KEY_CUSTOM, null) ?: return null
+        val raw = open(encoded) ?: return null
+        return runCatching { CustomApiConfig.fromJson(JSONObject(raw)) }.getOrNull()
+    }
+
+    fun activeCustomConfigOrNull(): CustomApiConfig? =
+        if (providerMode == ProviderMode.CUSTOM) loadCustomConfig()?.takeIf { it.isComplete() } else null
+
+    fun useChatGptMode() {
+        store.edit().putString(KEY_MODE, ProviderMode.CHATGPT.name).apply()
+    }
+
     fun signOut() {
         store.edit().clear().apply()
-        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias) }
     }
 
     private fun encode(bytes: ByteArray) =
@@ -126,10 +175,9 @@ class ChatLogin(context: Context) {
     class ExchangeFailed(val status: Int) : Exception()
 
     fun access(refresh: Boolean): String {
-        val data = Base64.decode(store.getString("session", ""), Base64.NO_WRAP)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOf(12)))
-        val auth = JSONObject(String(cipher.doFinal(data, 12, data.size - 12)))
+        val plain = open(store.getString(KEY_SESSION, "") ?: "")
+            ?: throw ExchangeFailed(401)
+        val auth = JSONObject(plain)
         if (!refresh && auth.getLong("expires") > System.currentTimeMillis() + 60_000)
             return auth.getString("access_token")
         return exchange(mapOf("grant_type" to "refresh_token", "refresh_token" to auth.getString("refresh_token")))
@@ -153,10 +201,11 @@ class ChatLogin(context: Context) {
             val auth = JSONObject().put("access_token", access)
                 .put("refresh_token", result.optString("refresh_token").ifEmpty { fields["refresh_token"] })
                 .put("expires", System.currentTimeMillis() + result.optLong("expires_in", 3600) * 1000)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key())
-            val bytes = cipher.iv + cipher.doFinal(auth.toString().toByteArray())
-            check(store.edit().putString("session", Base64.encodeToString(bytes, Base64.NO_WRAP)).commit())
+            val encoded = seal(auth.toString())
+            check(store.edit()
+                .putString(KEY_SESSION, encoded)
+                .putString(KEY_MODE, ProviderMode.CHATGPT.name)
+                .commit())
             return access
         } finally { request.disconnect() }
     }

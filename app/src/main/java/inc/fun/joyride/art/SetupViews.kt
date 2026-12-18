@@ -253,7 +253,7 @@ private fun Context.illustration(scene: SkyView.Scene) = FrameLayout(this).apply
 
 /** The two account and access steps share nOS's title, interactive stage and footer. */
 internal class SetupView(
-    context: Context, access: Boolean, back: () -> Unit, private val primary: () -> Unit, skip: () -> Unit
+    context: Context, access: Boolean, back: () -> Unit, private val primary: () -> Unit, private val skip: () -> Unit
 ) : LinearLayout(context) {
     private val heading = context.title("")
     private val detail = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
@@ -340,13 +340,33 @@ internal class SetupView(
         }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
     }
 
-    fun show(title: String, body: CharSequence, button: String, canSkip: Boolean = false, busy: Boolean = false) {
+    fun show(
+        title: String,
+        body: CharSequence,
+        button: String,
+        canSkip: Boolean = false,
+        busy: Boolean = false,
+        secondaryButton: String? = null,
+        onSecondary: (() -> Unit)? = null,
+    ) {
         heading.text = title
         detail.text = body
         action.text = button
         action.isEnabled = !busy
         action.alpha = if (busy) .6f else 1f
-        later.visibility = if (canSkip) VISIBLE else GONE
+        val showLater = canSkip || secondaryButton != null
+        later.visibility = if (showLater) VISIBLE else GONE
+        if (secondaryButton != null) {
+            later.text = secondaryButton
+            later.isEnabled = !busy
+            later.alpha = if (busy) .6f else 1f
+            later.setOnClickListener { onSecondary?.invoke() }
+        } else {
+            later.text = "Skip for now"
+            later.isEnabled = true
+            later.alpha = 1f
+            later.setOnClickListener { skip() }
+        }
     }
 }
 

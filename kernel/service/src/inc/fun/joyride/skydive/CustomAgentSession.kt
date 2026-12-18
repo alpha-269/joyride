@@ -1,0 +1,300 @@
+package inc.`fun`.joyride.skydive
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import inc.`fun`.joyride.skydive.CustomAgentProtocol.AgentAction
+import inc.`fun`.joyride.skydive.CustomAgentProtocol.TurnRecord
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import kotlin.coroutines.resume
+
+/** Runs an OpenAI-compatible or OpenRouter (with thinking) UI control loop over Accessibility + MediaProjection. */
+internal class CustomAgentSession(
+    private val owner: SkydiveForeground,
+    private val ax: SkydiveWindows,
+    private val task: String,
+    private val permission: Intent,
+    private val screen: Rect,
+    private var captureSize: Pair<Int, Int>,
+    private val config: CustomApiConfig,
+) : AutoCloseable {
+    companion object {
+        private const val MAX_STEPS = 25
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var grabber: CustomScreenGrabber? = null
+    @Volatile private var closed = false
+    @Volatile private var visionSupported = config.visionEnabled
+
+    fun start() {
+        scope.launch {
+            try {
+                if (config.visionEnabled) {
+                    grabber = CustomScreenGrabber(
+                        context = owner,
+                        permissionIntent = permission,
+                        width = captureSize.first,
+                        height = captureSize.second,
+                        onStopped = { finish("Screen sharing ended") },
+                    ).also { it.start() }
+                }
+                withContext(Dispatchers.Main) {
+                    if (!closed) {
+                        owner.connected(voice = false)
+                        owner.announce("Thinking...")
+                    }
+                }
+                runLoop()
+            } catch (_: CancellationException) {
+                // Stopped normally.
+            } catch (e: CustomApiClient.ApiStatus) {
+                val hint = when (e.code) {
+                    401, 403 -> "API key rejected (HTTP ${e.code})"
+                    404 -> "Endpoint or model not found (HTTP 404)"
+                    429 -> "Rate limited (HTTP 429)"
+                    else -> "API HTTP ${e.code}"
+                }
+                finish(if (e.detail.isNotBlank()) "$hint: ${e.detail}" else hint)
+            } catch (e: Exception) {
+                Log.w("Joyride", "Custom agent failed: ${e.javaClass.simpleName}: ${e.message}")
+                finish(e.message?.take(120) ?: "Custom agent failed")
+            }
+        }
+    }
+
+    private suspend fun runLoop() {
+        val history = mutableListOf<TurnRecord>()
+        delay(350)
+        for (step in 1..MAX_STEPS) {
+            if (closed) return
+            val snapshot = captureUiOnMain()
+            val screenshot = if (visionSupported) grabber?.captureJpegBase64() else null
+            val responseJson = requestWithVisionFallback(snapshot, screenshot, history, step)
+            val parsed = CustomAgentProtocol.parseAgentResponse(responseJson)
+            if (closed) return
+
+            parsed.action.say?.let { msg ->
+                withContext(Dispatchers.Main) { if (!closed) owner.announce(msg) }
+            }
+
+            if (parsed.action is AgentAction.Done) {
+                finish(reason = null, pillMessage = parsed.action.message)
+                return
+            }
+
+            val outcome = executeAction(parsed.action, snapshot)
+            history.add(TurnRecord(parsed.rawJson, outcome))
+            delay(500)
+        }
+        finish(reason = null, pillMessage = "Reached $MAX_STEPS step limit")
+    }
+
+    private fun requestWithVisionFallback(
+        snapshot: CustomUiTree.Snapshot,
+        screenshot: String?,
+        history: List<TurnRecord>,
+        step: Int,
+    ): String {
+        val body = CustomAgentProtocol.buildChatRequest(
+            config = config,
+            task = task,
+            screenWidth = screen.width(),
+            screenHeight = screen.height(),
+            foregroundApp = snapshot.appLabel,
+            foregroundPackage = snapshot.packageName,
+            compactUiTree = snapshot.formatted,
+            history = history,
+            screenshotJpegBase64 = screenshot,
+            stepIndex = step,
+            maxSteps = MAX_STEPS,
+        )
+        return try {
+            CustomApiClient.complete(config, body)
+        } catch (e: CustomApiClient.ApiStatus) {
+            if (screenshot != null && CustomAgentProtocol.isUnsupportedVisionError(e.code, e.detail)) {
+                visionSupported = false
+                main.post { if (!closed) owner.announce("Text UI mode") }
+                val textOnly = CustomAgentProtocol.buildChatRequest(
+                    config = config,
+                    task = task,
+                    screenWidth = screen.width(),
+                    screenHeight = screen.height(),
+                    foregroundApp = snapshot.appLabel,
+                    foregroundPackage = snapshot.packageName,
+                    compactUiTree = snapshot.formatted,
+                    history = history,
+                    screenshotJpegBase64 = null,
+                    stepIndex = step,
+                    maxSteps = MAX_STEPS,
+                )
+                CustomApiClient.complete(config, textOnly)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun captureUiOnMain(): CustomUiTree.Snapshot = suspendCancellableCoroutine { cont ->
+        main.post {
+            val snap = runCatching { CustomUiTree.capture(ax, screen) }
+                .getOrElse { CustomUiTree.Snapshot("", "", "(UI unavailable)", emptyList()) }
+            if (cont.isActive) cont.resume(snap)
+        }
+    }
+
+    private suspend fun executeAction(action: AgentAction, snapshot: CustomUiTree.Snapshot): String = when (action) {
+        is AgentAction.Tap -> {
+            val (x, y) = resolvePoint(action.node, action.x, action.y, snapshot)
+                ?: return "Error: node ${action.node} not found on current screen"
+            val ok = dispatchGesture("click", JSONObject().put("x", x).put("y", y))
+            if (ok) "Tapped ($x,$y)" else "Tap at ($x,$y) rejected"
+        }
+        is AgentAction.LongPress -> {
+            val (x, y) = resolvePoint(action.node, action.x, action.y, snapshot)
+                ?: return "Error: node ${action.node} not found on current screen"
+            val ok = dispatchGesture("click", JSONObject().put("x", x).put("y", y).put("mouse_button", "right"))
+            if (ok) "Long-pressed ($x,$y)" else "Long-press rejected"
+        }
+        is AgentAction.Swipe -> {
+            val (x1, y1, x2, y2) = resolveSwipe(action)
+            val ok = dispatchGesture(
+                "drag",
+                JSONObject().put("from_x", x1).put("from_y", y1).put("to_x", x2).put("to_y", y2),
+            )
+            if (ok) "Swiped ($x1,$y1)->($x2,$y2)" else "Swipe rejected"
+        }
+        is AgentAction.TypeText -> {
+            if (action.node != null) {
+                val (x, y) = resolvePoint(action.node, null, null, snapshot)
+                    ?: return "Error: node ${action.node} not found"
+                dispatchGesture("click", JSONObject().put("x", x).put("y", y))
+                delay(280)
+            }
+            val ok = onMain {
+                owner.observe()
+                val target = ax.target() ?: return@onMain false
+                if (action.clear) {
+                    SkydiveEditor.apply(ax, target, JSONObject().put("key", "ctrl+a"), null)
+                    SkydiveEditor.apply(ax, target, JSONObject().put("key", "BackSpace"), null)
+                }
+                val typed = SkydiveEditor.apply(ax, target, JSONObject(), action.text)
+                if (typed && action.submit) {
+                    SkydiveEditor.apply(ax, target, JSONObject().put("key", "enter"), null)
+                }
+                typed
+            }
+            if (ok) "Typed text" else "Could not type into focused field (tap editable field first)"
+        }
+        is AgentAction.PressKey -> {
+            val ok = onMain {
+                when (action.key) {
+                    "back", "esc", "escape" -> ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    "home" -> ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    "recents" -> ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                    "notifications" -> ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+                    "enter", "return" -> {
+                        val target = ax.target() ?: return@onMain false
+                        SkydiveEditor.apply(ax, target, JSONObject().put("key", "enter"), null)
+                    }
+                    else -> false
+                }
+            }
+            if (ok) "Pressed ${action.key}" else "Key ${action.key} failed"
+        }
+        is AgentAction.LaunchApp -> {
+            val pkg = onMain { CustomUiTree.resolveLaunchPackage(owner.packageManager, action.packageOrLabel) }
+                ?: return "Error: no installed app matching '${action.packageOrLabel}'"
+            val launched = onMain {
+                val launchIntent = owner.packageManager.getLaunchIntentForPackage(pkg)
+                    ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    ?: return@onMain false
+                runCatching { ax.startActivity(launchIntent); true }.getOrDefault(false)
+            }
+            if (launched) {
+                delay(700)
+                "Launched $pkg"
+            } else {
+                "Error: could not launch $pkg"
+            }
+        }
+        is AgentAction.Wait -> {
+            delay(action.ms.toLong())
+            "Waited ${action.ms}ms"
+        }
+        is AgentAction.Done -> "Done"
+    }
+
+    private fun resolvePoint(nodeIdx: Int?, x: Int?, y: Int?, snapshot: CustomUiTree.Snapshot): Pair<Int, Int>? {
+        if (nodeIdx != null) {
+            val found = snapshot.nodes.firstOrNull { it.index == nodeIdx } ?: return null
+            return found.cx.coerceIn(0, maxOf(0, screen.width() - 1)) to
+                found.cy.coerceIn(0, maxOf(0, screen.height() - 1))
+        }
+        val px = x ?: return null
+        val py = y ?: return null
+        return px.coerceIn(0, maxOf(0, screen.width() - 1)) to py.coerceIn(0, maxOf(0, screen.height() - 1))
+    }
+
+    private fun resolveSwipe(action: AgentAction.Swipe): List<Int> {
+        val w = screen.width().coerceAtLeast(100)
+        val h = screen.height().coerceAtLeast(100)
+        val cx = w / 2
+        val cy = h / 2
+        return when (action.direction) {
+            "up" -> listOf(cx, (h * 0.72f).toInt(), cx, (h * 0.25f).toInt())
+            "down" -> listOf(cx, (h * 0.28f).toInt(), cx, (h * 0.75f).toInt())
+            "left" -> listOf((w * 0.82f).toInt(), cy, (w * 0.18f).toInt(), cy)
+            "right" -> listOf((w * 0.18f).toInt(), cy, (w * 0.82f).toInt(), cy)
+            else -> listOf(
+                (action.x1 ?: cx).coerceIn(0, w - 1),
+                (action.y1 ?: (h * 0.7f).toInt()).coerceIn(0, h - 1),
+                (action.x2 ?: cx).coerceIn(0, w - 1),
+                (action.y2 ?: (h * 0.3f).toInt()).coerceIn(0, h - 1),
+            )
+        }
+    }
+
+    private suspend fun dispatchGesture(method: String, params: JSONObject): Boolean =
+        suspendCancellableCoroutine { cont ->
+            main.post {
+                if (closed) {
+                    if (cont.isActive) cont.resume(false)
+                    return@post
+                }
+                owner.dispatchScreenGesture(method, params) { ok ->
+                    if (cont.isActive) cont.resume(ok)
+                }
+            }
+        }
+
+    private suspend fun <T> onMain(block: () -> T): T = suspendCancellableCoroutine { cont ->
+        main.post {
+            if (cont.isActive) cont.resume(block())
+        }
+    }
+
+    private fun finish(reason: String?, pillMessage: String? = null) {
+        if (closed) return
+        main.post {
+            if (!closed) owner.end(reason = reason, pillMessage = pillMessage)
+        }
+    }
+
+    fun resize(next: Pair<Int, Int>) {
+        captureSize = next
+        grabber?.resize(next.first, next.second)
+    }
+
+    override fun close() {
+        closed = true
+        scope.cancel()
+        grabber?.close()
+        grabber = null
+    }
+}
