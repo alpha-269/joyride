@@ -92,8 +92,7 @@ class MainActivity : ComponentActivity() {
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
         pendingTask = state?.getString("pendingTask").orEmpty()
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
-        pendingStart = state?.getBoolean("pendingStart") == true &&
-            (!login.usingCustomApi || controlsWait.deadline != 0L || pendingTask.isNotBlank())
+        pendingStart = state?.getBoolean("pendingStart") == true
         accessDenied = state?.getBoolean("accessDenied") == true
         widgetStart = state?.getBoolean("widgetStart") ?: isWidgetStart(intent)
         val saved = state?.getString("page")?.let(Page::valueOf)
@@ -455,6 +454,13 @@ class MainActivity : ComponentActivity() {
             openCustomApiSetup()
             true
         }
+        val custom = login.activeCustomConfigOrNull()
+        if (custom != null) {
+            options.menu.add(R.string.type_task_option).setOnMenuItemClickListener {
+                askTaskAndStart(custom.summaryLabel())
+                true
+            }
+        }
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
                 unwrapped = false
@@ -477,32 +483,8 @@ class MainActivity : ComponentActivity() {
         options.show()
     }
 
-    private fun startVoice() {
-        if (page != Page.HOME || accessDenied || live || pendingStart) return
-        offerWidget = false
-        message = ""
-        if (!login.signedIn) return show(Page.SIGN_IN)
-        pendingStart = true
-        controlsWait.begin(SystemClock.uptimeMillis())
-        refresh()
-    }
-
-    private fun requestVoicePermissions() {
-        val customConfig = login.activeCustomConfigOrNull()
-        if (customConfig != null) {
-            if (pendingTask.isNotBlank()) {
-                share()
-            } else {
-                askTaskAndShare(customConfig.summaryLabel())
-            }
-            return
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
-        else share()
-    }
-
-    private fun askTaskAndShare(configSummary: String) {
+    private fun askTaskAndStart(configSummary: String) {
+        if (live || pendingStart || signing) return
         dialog?.dismiss()
         val (promptDialog, input) = CustomApiDialog.showTaskPromptDialog(
             context = this,
@@ -516,16 +498,40 @@ class MainActivity : ComponentActivity() {
             },
             onSubmit = { task ->
                 pendingTask = task
-                share()
+                offerWidget = false
+                message = ""
+                pendingStart = true
+                controlsWait.begin(SystemClock.uptimeMillis())
+                refresh()
             },
             onCancel = {
-                pendingStart = false
                 pendingTask = ""
-                refresh()
+                speechTarget = null
             },
         )
         dialog = promptDialog
         speechTarget = input
+    }
+
+    private fun startVoice() {
+        if (page != Page.HOME || accessDenied || live || pendingStart) return
+        offerWidget = false
+        message = ""
+        pendingTask = ""
+        if (!login.signedIn) return show(Page.SIGN_IN)
+        pendingStart = true
+        controlsWait.begin(SystemClock.uptimeMillis())
+        refresh()
+    }
+
+    private fun requestVoicePermissions() {
+        if (pendingTask.isNotBlank() && login.usingCustomApi) {
+            share()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
+        else share()
     }
 
     private fun share() {
@@ -569,7 +575,6 @@ class MainActivity : ComponentActivity() {
         pendingTask = ""
         if (result == RESULT_OK && data != null && login.signedIn && !live) {
             if (!connected) message = getString(R.string.controls_timeout)
-            else if (login.usingCustomApi && task.isBlank()) message = "Enter a task to start."
             else startForegroundService(Intent(this, SkydiveForeground::class.java)
                 .putExtra("projection", data).putExtra("task", task))
         }

@@ -11,6 +11,8 @@
         <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
         <intent><action android:name="android.intent.action.ALL_APPS"/></intent>
         <intent><action android:name="android.speech.action.RECOGNIZE_SPEECH"/></intent>
+        <intent><action android:name="android.speech.RecognitionService"/></intent>
+        <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
     </queries>
     <application android:label="@string/app_name" android:theme="@style/App"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"

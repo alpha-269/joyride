@@ -94,6 +94,13 @@ internal object CustomApiDialog {
             textSize = 15f
         }
 
+        val ttsSwitch = Switch(context).apply {
+            text = context.getString(R.string.tts_toggle)
+            isChecked = current.ttsEnabled
+            setTextColor(textPrimary)
+            textSize = 15f
+        }
+
         val effortContainer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.START
@@ -185,9 +192,10 @@ internal object CustomApiDialog {
             },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = context.dp(2)
-                bottomMargin = context.dp(12)
+                bottomMargin = context.dp(10)
             },
         )
+        root.addView(ttsSwitch, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
 
         val statusView = TextView(context).apply {
             textSize = 13f
@@ -202,6 +210,7 @@ internal object CustomApiDialog {
             thinkingEnabled = thinkingSwitch.isChecked,
             thinkingEffort = selectedEffort,
             visionEnabled = visionSwitch.isChecked,
+            ttsEnabled = ttsSwitch.isChecked,
         ).normalized()
 
         val testBtn = chipButton(context, context.getString(R.string.test_connection)) { btn ->

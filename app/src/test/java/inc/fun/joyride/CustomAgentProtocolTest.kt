@@ -14,6 +14,7 @@ class CustomAgentProtocolTest {
             thinkingEnabled = true,
             thinkingEffort = "HIGH",
             visionEnabled = false,
+            ttsEnabled = false,
         )
         assertTrue(cfg.isComplete())
         assertTrue(cfg.isOpenRouter())
@@ -24,6 +25,7 @@ class CustomAgentProtocolTest {
         assertTrue(roundTrip.thinkingEnabled)
         assertEquals("high", roundTrip.thinkingEffort)
         assertFalse(roundTrip.visionEnabled)
+        assertFalse(roundTrip.ttsEnabled)
         assertEquals("openrouter.ai", roundTrip.hostLabel())
         assertFalse(cfg.copy(apiKey = " ").isComplete())
         assertFalse(cfg.copy(modelSlug = "").isComplete())
@@ -142,5 +144,13 @@ class CustomAgentProtocolTest {
         assertTrue(CustomAgentProtocol.isUnsupportedVisionError(400, "Model does not support image_url input"))
         assertTrue(CustomAgentProtocol.isUnsupportedVisionError(422, "Invalid parameter: vision is not supported"))
         assertFalse(CustomAgentProtocol.isUnsupportedVisionError(401, "Invalid API key"))
+    }
+
+    @Test fun stopPhrasesDetectHandsFreeEndingsOnly() {
+        assertTrue(CustomAgentProtocol.isStopPhrase("Stop!"))
+        assertTrue(CustomAgentProtocol.isStopPhrase("no thanks"))
+        assertTrue(CustomAgentProtocol.isStopPhrase("That's all"))
+        assertFalse(CustomAgentProtocol.isStopPhrase("Open Spotify and play music"))
+        assertFalse(CustomAgentProtocol.isStopPhrase(""))
     }
 }

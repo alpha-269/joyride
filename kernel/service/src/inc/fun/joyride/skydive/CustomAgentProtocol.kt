@@ -145,6 +145,22 @@ internal object CustomAgentProtocol {
         return body
     }
 
+    fun isStopPhrase(transcript: String): Boolean {
+        val clean = transcript.trim().lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9' ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isEmpty()) return false
+        return clean in STOP_PHRASES
+    }
+
+    private val STOP_PHRASES = setOf(
+        "stop", "cancel", "done", "exit", "quit", "bye", "goodbye",
+        "no", "nope", "nothing", "none", "never mind", "nevermind",
+        "that's it", "thats it", "that is it", "that's all", "thats all", "that is all",
+        "all good", "i'm good", "im good", "thanks", "thank you", "no thanks", "no thank you",
+    )
+
     fun isUnsupportedVisionError(statusCode: Int, errorBody: String): Boolean {
         if (statusCode != 400 && statusCode != 422) return false
         val low = errorBody.lowercase(Locale.ROOT)

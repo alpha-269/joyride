@@ -6,17 +6,20 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import inc.`fun`.joyride.MainActivity
+import inc.`fun`.joyride.R
 import inc.`fun`.joyride.skydive.CustomAgentProtocol.AgentAction
 import inc.`fun`.joyride.skydive.CustomAgentProtocol.TurnRecord
+import inc.`fun`.joyride.skydive.CustomVoiceBridge.ListenResult
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import kotlin.coroutines.resume
 
-/** Runs an OpenAI-compatible or OpenRouter (with thinking) UI control loop over Accessibility + MediaProjection. */
+/** Runs a voice-first (or typed) OpenAI-compatible / OpenRouter thinking UI control loop. */
 internal class CustomAgentSession(
     private val owner: SkydiveForeground,
     private val ax: SkydiveWindows,
-    private val task: String,
+    private val initialTask: String,
     private val permission: Intent,
     private val screen: Rect,
     private var captureSize: Pair<Int, Int>,
@@ -29,6 +32,7 @@ internal class CustomAgentSession(
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var grabber: CustomScreenGrabber? = null
+    private val voice = CustomVoiceBridge(owner, speakReplies = config.ttsEnabled)
     @Volatile private var closed = false
     @Volatile private var visionSupported = config.visionEnabled
 
@@ -44,13 +48,23 @@ internal class CustomAgentSession(
                         onStopped = { finish("Screen sharing ended") },
                     ).also { it.start() }
                 }
+                val isVoice = initialTask.isBlank()
                 withContext(Dispatchers.Main) {
-                    if (!closed) {
-                        owner.connected(voice = false)
-                        owner.announce("Thinking...")
+                    if (!closed) owner.connected(voice = isVoice)
+                }
+                if (isVoice) {
+                    runVoiceConversation()
+                } else {
+                    withContext(Dispatchers.Main) {
+                        if (!closed) owner.announce("Thinking...")
+                    }
+                    val summary = runTaskLoop(initialTask, mutableListOf())
+                    if (summary != null && !closed) {
+                        withContext(Dispatchers.Main) { if (!closed) owner.announce(summary) }
+                        voice.speakAndAwait(summary)
+                        finish(reason = null, pillMessage = summary)
                     }
                 }
-                runLoop()
             } catch (_: CancellationException) {
                 // Stopped normally.
             } catch (e: CustomApiClient.ApiStatus) {
@@ -68,34 +82,106 @@ internal class CustomAgentSession(
         }
     }
 
-    private suspend fun runLoop() {
+    private suspend fun runVoiceConversation() {
         val history = mutableListOf<TurnRecord>()
+        var lastAnswer: String? = null
+        var firstTurn = true
         delay(350)
+
+        while (!closed) {
+            val prompt = if (firstTurn) owner.getString(R.string.listening) else owner.getString(R.string.listening_followup)
+            withContext(Dispatchers.Main) {
+                if (!closed) {
+                    owner.announce(prompt)
+                    MainActivity.update(owner.getString(R.string.listening))
+                }
+            }
+
+            val spoken = listenWithRetry(retries = if (firstTurn) 2 else 1)
+            when (spoken) {
+                is ListenResult.Transcript -> {
+                    val userSpeech = spoken.text
+                    if (CustomAgentProtocol.isStopPhrase(userSpeech)) {
+                        finish(reason = null, pillMessage = lastAnswer ?: "Done")
+                        return
+                    }
+                    firstTurn = false
+                    history.add(TurnRecord("""{"action":"user_voice","transcript":${JSONObject.quote(userSpeech)}}""", "Voice instruction received"))
+                    withContext(Dispatchers.Main) {
+                        if (!closed) {
+                            MainActivity.update(owner.getString(R.string.working))
+                            owner.announce("\"$userSpeech\" · Thinking...")
+                        }
+                    }
+                    val doneMessage = runTaskLoop(userSpeech, history) ?: return
+                    lastAnswer = doneMessage
+                    withContext(Dispatchers.Main) {
+                        if (!closed) owner.announce(doneMessage)
+                    }
+                    voice.speakAndAwait(doneMessage)
+                    delay(200)
+                }
+                ListenResult.RetryableSilence -> {
+                    finish(
+                        reason = if (firstTurn) owner.getString(R.string.voice_no_speech) else null,
+                        pillMessage = if (firstTurn) null else lastAnswer,
+                    )
+                    return
+                }
+                is ListenResult.Failed -> {
+                    val msg = if (spoken.unavailable) {
+                        owner.getString(R.string.voice_unavailable)
+                    } else spoken.reason
+                    finish(reason = msg)
+                    return
+                }
+            }
+        }
+    }
+
+    private suspend fun listenWithRetry(retries: Int): ListenResult {
+        var attempt = 0
+        while (!closed) {
+            val res = voice.listenOnce { partial ->
+                main.post { if (!closed) owner.announce("\"$partial\"") }
+            }
+            if (res !is ListenResult.RetryableSilence || attempt >= retries || closed) return res
+            attempt++
+            main.post { if (!closed) owner.announce(owner.getString(R.string.listening_again)) }
+            delay(250)
+        }
+        return ListenResult.RetryableSilence
+    }
+
+    private suspend fun runTaskLoop(task: String, history: MutableList<TurnRecord>): String? {
+        delay(250)
         for (step in 1..MAX_STEPS) {
-            if (closed) return
+            if (closed) return null
             val snapshot = captureUiOnMain()
             val screenshot = if (visionSupported) grabber?.captureJpegBase64() else null
-            val responseJson = requestWithVisionFallback(snapshot, screenshot, history, step)
+            val responseJson = requestWithVisionFallback(task, snapshot, screenshot, history, step)
             val parsed = CustomAgentProtocol.parseAgentResponse(responseJson)
-            if (closed) return
+            if (closed) return null
 
             parsed.action.say?.let { msg ->
                 withContext(Dispatchers.Main) { if (!closed) owner.announce(msg) }
+                if (parsed.action !is AgentAction.Done) voice.speakQueued(msg)
             }
 
             if (parsed.action is AgentAction.Done) {
-                finish(reason = null, pillMessage = parsed.action.message)
-                return
+                history.add(TurnRecord(parsed.rawJson, "Done: ${parsed.action.message}"))
+                return parsed.action.message
             }
 
             val outcome = executeAction(parsed.action, snapshot)
             history.add(TurnRecord(parsed.rawJson, outcome))
             delay(500)
         }
-        finish(reason = null, pillMessage = "Reached $MAX_STEPS step limit")
+        return "Reached $MAX_STEPS step limit"
     }
 
     private fun requestWithVisionFallback(
+        task: String,
         snapshot: CustomUiTree.Snapshot,
         screenshot: String?,
         history: List<TurnRecord>,
@@ -294,6 +380,7 @@ internal class CustomAgentSession(
     override fun close() {
         closed = true
         scope.cancel()
+        voice.close()
         grabber?.close()
         grabber = null
     }

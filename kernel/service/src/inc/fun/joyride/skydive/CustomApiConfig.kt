@@ -12,6 +12,7 @@ data class CustomApiConfig(
     val thinkingEnabled: Boolean = true,
     val thinkingEffort: String = "medium",
     val visionEnabled: Boolean = true,
+    val ttsEnabled: Boolean = true,
 ) {
     fun normalized(): CustomApiConfig = copy(
         baseUrl = baseUrl.trim().trimEnd('/'),
@@ -45,6 +46,7 @@ data class CustomApiConfig(
             .put("thinking_enabled", clean.thinkingEnabled)
             .put("thinking_effort", clean.thinkingEffort)
             .put("vision_enabled", clean.visionEnabled)
+            .put("tts_enabled", clean.ttsEnabled)
     }
 
     companion object {
@@ -77,6 +79,7 @@ data class CustomApiConfig(
             thinkingEnabled = obj.optBoolean("thinking_enabled", true),
             thinkingEffort = normalizeEffort(obj.optString("thinking_effort", "medium")),
             visionEnabled = obj.optBoolean("vision_enabled", true),
+            ttsEnabled = obj.optBoolean("tts_enabled", true),
         ).normalized()
     }
 }

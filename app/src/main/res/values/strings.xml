@@ -54,10 +54,16 @@
     <string name="openrouter_thinking">Thinking (OpenRouter reasoning)</string>
     <string name="vision_toggle">Send screenshots (Vision)</string>
     <string name="vision_hint">Keep off for text-only models; UI tree is always sent.</string>
+    <string name="tts_toggle">Speak replies aloud (Voice output)</string>
     <string name="test_connection">Test connection</string>
     <string name="testing_connection">Testing connection…</string>
     <string name="save_action">Save</string>
     <string name="use_chatgpt">Use ChatGPT</string>
+    <string name="type_task_option">Type a task…</string>
+    <string name="listening_followup">Anything else?</string>
+    <string name="listening_again">Still listening…</string>
+    <string name="voice_no_speech">Didn’t hear anything. Tap Start to try again.</string>
+    <string name="voice_unavailable">Speech recognition is unavailable here. Use ••• → Type a task…</string>
     <string name="ask_joy_title">Ask Joy</string>
     <string name="ask_joy_hint">What should Joy do on your phone?</string>
     <string name="run_task">Run</string>

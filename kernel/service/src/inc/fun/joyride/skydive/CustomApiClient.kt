@@ -111,7 +111,7 @@ internal object CustomApiClient {
         }
     }
 
-    fun complete(config: CustomApiConfig, requestBody: JSONObject, timeoutMs: Int = 45_000): String {
+    fun complete(config: CustomApiConfig, requestBody: JSONObject, timeoutMs: Int = 60_000): String {
         val clean = config.normalized()
         val bytes = requestBody.toString().toByteArray(StandardCharsets.UTF_8)
         val conn = openConnection(CustomAgentProtocol.resolveCompletionsUrl(clean.baseUrl), clean, timeoutMs)
