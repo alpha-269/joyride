@@ -3,6 +3,8 @@ package inc.`fun`.joyride.skydive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.Locale
 
 /** Pure protocol helpers for OpenAI-compatible and OpenRouter thinking requests. */
@@ -44,6 +46,123 @@ internal object CustomAgentProtocol {
         val rawJson: String,
         val reasoningPreview: String? = null,
     )
+
+    data class WatchObservation(
+        val say: String,
+        val changed: Boolean,
+    )
+
+    fun computeFingerprint(pkg: String, compactUiTree: String, screenshotJpegBase64: String?): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(pkg.toByteArray(StandardCharsets.UTF_8))
+        md.update(0.toByte())
+        md.update(compactUiTree.toByteArray(StandardCharsets.UTF_8))
+        md.update(0.toByte())
+        if (!screenshotJpegBase64.isNullOrEmpty()) {
+            val len = screenshotJpegBase64.length
+            // Hash length + evenly spaced slices for fast change detection on base64 JPEGs.
+            md.update(len.toString().toByteArray(StandardCharsets.UTF_8))
+            val step = maxOf(1, len / 64)
+            var idx = 0
+            while (idx < len) {
+                val end = minOf(len, idx + 32)
+                md.update(screenshotJpegBase64.substring(idx, end).toByteArray(StandardCharsets.UTF_8))
+                idx += maxOf(32, step)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun buildWatchRequest(
+        config: CustomApiConfig,
+        instruction: String,
+        screenWidth: Int,
+        screenHeight: Int,
+        foregroundApp: String,
+        foregroundPackage: String,
+        compactUiTree: String,
+        recentNotes: List<String>,
+        screenshotJpegBase64: String? = null,
+    ): JSONObject {
+        val clean = config.normalized()
+        val messages = JSONArray()
+        messages.put(JSONObject().put("role", "system").put("content", WATCH_SYSTEM_PROMPT))
+
+        val recent = if (recentNotes.size > 4) recentNotes.takeLast(4) else recentNotes
+        if (recent.isNotEmpty()) {
+            val priorText = recent.joinToString("\n") { "- $it" }
+            messages.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("content", "Your recent updates (avoid repeating them):\n$priorText"),
+            )
+            messages.put(JSONObject().put("role", "assistant").put("content", """{"changed":false,"say":""}"""))
+        }
+
+        val stateText = buildString {
+            appendLine("Watch instruction: $instruction")
+            appendLine("Screen: ${screenWidth}x${screenHeight}px")
+            appendLine("Foreground: ${foregroundApp.ifBlank { foregroundPackage }} ($foregroundPackage)")
+            appendLine("Visible UI nodes:")
+            append(compactUiTree.ifBlank { "(none)" })
+        }
+
+        val userMsg = JSONObject().put("role", "user")
+        if (!screenshotJpegBase64.isNullOrBlank()) {
+            val parts = JSONArray()
+                .put(JSONObject().put("type", "text").put("text", stateText))
+                .put(
+                    JSONObject().put("type", "image_url").put(
+                        "image_url",
+                        JSONObject()
+                            .put("url", "data:image/jpeg;base64,$screenshotJpegBase64")
+                            .put("detail", "auto"),
+                    ),
+                )
+            userMsg.put("content", parts)
+        } else {
+            userMsg.put("content", stateText)
+        }
+        messages.put(userMsg)
+
+        val body = JSONObject()
+            .put("model", clean.modelSlug)
+            .put("messages", messages)
+
+        if (clean.thinkingEnabled) {
+            body.put(
+                "reasoning",
+                JSONObject()
+                    .put("enabled", true)
+                    .put("effort", CustomApiConfig.normalizeEffort(clean.thinkingEffort)),
+            )
+        } else if (clean.isOpenRouter()) {
+            body.put("reasoning", JSONObject().put("enabled", false))
+        }
+        return body
+    }
+
+    fun parseWatchResponse(responseJson: String): WatchObservation {
+        val root = JSONObject(responseJson)
+        val choices = root.optJSONArray("choices")
+            ?: throw IllegalStateException("Response missing choices")
+        if (choices.length() == 0) throw IllegalStateException("Response had empty choices")
+        val msg = choices.getJSONObject(0).optJSONObject("message")
+            ?: throw IllegalStateException("Choice missing message")
+
+        val cleaned = stripThinkBlocks(extractContentText(msg.opt("content")))
+        val jsonText = extractFirstJsonObject(cleaned)
+        if (jsonText != null) {
+            val obj = runCatching { JSONObject(jsonText) }.getOrNull()
+            if (obj != null) {
+                val say = obj.optString("say", obj.optString("message", obj.optString("text", ""))).trim()
+                val changed = if (obj.has("changed")) obj.optBoolean("changed", say.isNotEmpty()) else say.isNotEmpty()
+                return WatchObservation(say = say, changed = changed && say.isNotEmpty())
+            }
+        }
+        val plain = cleaned.replace("```", "").trim().take(240)
+        return WatchObservation(say = plain, changed = plain.isNotEmpty())
+    }
 
     private fun normalizedBasePath(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
@@ -370,5 +489,19 @@ Rules:
 - Swipe "up" scrolls down through lists/feeds; swipe "down" scrolls toward the top.
 - Keep "say" short (under 50 characters).
 - Never enter passwords or bypass confirmation prompts; if user confirmation/input is needed or task is complete, return "done".
+    """.trimIndent()
+
+    private val WATCH_SYSTEM_PROMPT = """
+You are Joy in Continuous Watch mode: a read-only live screen observer on Android.
+You CANNOT tap, swipe, type, or end the session. Keep watching until the user stops you.
+Always reply with ONE valid JSON object only (no markdown fences or extra text):
+{"changed":true,"say":"Short helpful update (1 concise sentence, under 120 chars)"}
+or when nothing meaningful changed since your recent updates:
+{"changed":false,"say":""}
+
+Rules:
+- Be concise, accurate, and easy to read on a floating banner or speak aloud.
+- Avoid repeating what you already said in recent updates.
+- Never claim you performed an action or tapped anything; only observe and inform.
     """.trimIndent()
 }

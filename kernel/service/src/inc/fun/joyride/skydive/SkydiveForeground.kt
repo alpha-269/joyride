@@ -57,6 +57,7 @@ class SkydiveForeground : android.app.Service() {
         if (active != null) return START_NOT_STICKY
         val projection = intent?.getParcelableExtra("projection", Intent::class.java)
         val task = intent?.getStringExtra("task")
+        val watch = intent?.getBooleanExtra("watch", false) == true
         val access = SkydiveWindows.instance
         if (access == null || task == null || projection == null) { stopSelf(); return START_NOT_STICKY }
         ax = access
@@ -67,7 +68,7 @@ class SkydiveForeground : android.app.Service() {
         val note = Notification.Builder(this, "session").setSmallIcon(R.drawable.notification_cursor)
             .setContentTitle(getString(R.string.session_active)).setContentText("Tap to stop sharing and control")
             .setContentIntent(stop).setOngoing(true).build()
-        val audio = if (task.isEmpty()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+        val audio = if (task.isEmpty() && !watch) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or audio)
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
@@ -84,14 +85,17 @@ class SkydiveForeground : android.app.Service() {
                 onStop = { end() },
             )
             if (customConfig != null) {
-                customSession = CustomAgentSession(this, ax, task, projection, screen, captureSize(), customConfig)
-                    .also { it.start() }
+                customSession = CustomAgentSession(
+                    this, ax, task, projection, screen, captureSize(), customConfig, watchMode = watch,
+                ).also { it.start() }
             } else {
                 peer = SkydivePeer(this, task, projection, captureSize()).also { it.start() }
             }
             main.postDelayed(deadline, handshake.toLong())
-            main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
-                transport.getLong("skydiveCallMs"))
+            if (!watch) {
+                main.postDelayed({ end(getString(R.string.pill_timeout), timedOut = true) },
+                    transport.getLong("skydiveCallMs"))
+            }
         } catch (_: Exception) { end("Could not start screen sharing. Check app control and try again.") }
         return START_NOT_STICKY
     }

@@ -26,9 +26,12 @@ internal class CustomAgentSession(
     private val screen: Rect,
     private var captureSize: Pair<Int, Int>,
     private val config: CustomApiConfig,
+    private val watchMode: Boolean = false,
 ) : AutoCloseable {
     companion object {
         private const val MAX_STEPS = 25
+        private const val WATCH_INTERVAL_MS = 2_500L
+        private const val WATCH_TRANSIENT_BACKOFF_MS = 5_000L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -38,6 +41,7 @@ internal class CustomAgentSession(
     private val activeConnection = AtomicReference<HttpURLConnection?>()
     @Volatile private var activeTaskJob: Job? = null
     @Volatile private var taskInterrupted = false
+    @Volatile private var forceWatchRefresh = false
     @Volatile private var closed = false
     @Volatile private var visionSupported = config.visionEnabled
 
@@ -53,11 +57,22 @@ internal class CustomAgentSession(
                         onStopped = { finish("Screen sharing ended") },
                     ).also { it.start() }
                 }
-                val isVoice = initialTask.isBlank()
+                val isVoice = !watchMode && initialTask.isBlank()
                 withContext(Dispatchers.Main) {
                     if (!closed) owner.connected(voice = isVoice)
                 }
-                if (isVoice) {
+                if (watchMode) {
+                    val prompt = initialTask.ifBlank {
+                        "Give brief live updates whenever the screen meaningfully changes."
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (!closed) {
+                            MainActivity.update("Watching")
+                            owner.announce("Watching screen…")
+                        }
+                    }
+                    runWatchLoop(prompt)
+                } else if (isVoice) {
                     runVoiceConversation()
                 } else {
                     withContext(Dispatchers.Main) {
@@ -89,9 +104,21 @@ internal class CustomAgentSession(
         }
     }
 
-    /** Cancel current step/speech without closing the voice session (in voice mode). */
+    /** Cancel current step/speech without closing the voice or watch session. */
     fun interrupt() {
         if (closed) return
+        if (watchMode) {
+            forceWatchRefresh = true
+            voice.stopSpeaking()
+            val conn = activeConnection.getAndSet(null)
+            if (conn != null) {
+                scope.launch { runCatching { conn.disconnect() } }
+            }
+            main.post {
+                if (!closed) owner.announce("Refreshing…")
+            }
+            return
+        }
         taskInterrupted = true
         voice.stopSpeaking()
         activeTaskJob?.cancel()
@@ -101,6 +128,107 @@ internal class CustomAgentSession(
         }
         main.post {
             if (!closed) owner.announce("Interrupted")
+        }
+    }
+
+    private suspend fun runWatchLoop(instruction: String) {
+        val recentNotes = mutableListOf<String>()
+        var lastFingerprint: String? = null
+        var lastSpoken = ""
+        delay(500)
+
+        while (!closed) {
+            val snapshot = captureUiOnMain()
+            if (closed) return
+            if (snapshot.packageName.isBlank() || snapshot.packageName == owner.packageName) {
+                delay(WATCH_INTERVAL_MS)
+                continue
+            }
+            val screenshot = if (visionSupported) grabber?.captureJpegBase64() else null
+            val fp = CustomAgentProtocol.computeFingerprint(snapshot.packageName, snapshot.formatted, screenshot)
+            val forced = forceWatchRefresh
+            if (!forced && fp == lastFingerprint) {
+                delay(WATCH_INTERVAL_MS)
+                continue
+            }
+            forceWatchRefresh = false
+            lastFingerprint = fp
+
+            val responseJson = try {
+                requestWatchWithVisionFallback(instruction, snapshot, screenshot, recentNotes)
+            } catch (e: CustomApiClient.ApiStatus) {
+                if (e.code == 401 || e.code == 403 || e.code == 404) throw e
+                if (!forceWatchRefresh) {
+                    main.post { if (!closed) owner.announce("Retrying (${e.code})…") }
+                    lastFingerprint = null
+                    delay(WATCH_TRANSIENT_BACKOFF_MS)
+                }
+                continue
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!forceWatchRefresh) {
+                    Log.w("Joyride", "Watch poll skipped: ${e.javaClass.simpleName}: ${e.message}")
+                    lastFingerprint = null
+                    delay(WATCH_TRANSIENT_BACKOFF_MS)
+                }
+                continue
+            }
+            if (closed) return
+            if (forceWatchRefresh) continue
+
+            val obs = runCatching { CustomAgentProtocol.parseWatchResponse(responseJson) }.getOrNull()
+            if (obs != null && obs.changed && obs.say.isNotBlank() && obs.say != lastSpoken) {
+                lastSpoken = obs.say
+                recentNotes.add(obs.say)
+                if (recentNotes.size > 4) recentNotes.removeAt(0)
+                withContext(Dispatchers.Main) {
+                    if (!closed) owner.announce(obs.say)
+                }
+                voice.speakQueued(obs.say)
+            }
+            delay(WATCH_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun requestWatchWithVisionFallback(
+        instruction: String,
+        snapshot: CustomUiTree.Snapshot,
+        screenshot: String?,
+        recentNotes: List<String>,
+    ): String {
+        val body = CustomAgentProtocol.buildWatchRequest(
+            config = config,
+            instruction = instruction,
+            screenWidth = screen.width(),
+            screenHeight = screen.height(),
+            foregroundApp = snapshot.appLabel,
+            foregroundPackage = snapshot.packageName,
+            compactUiTree = snapshot.formatted,
+            recentNotes = recentNotes,
+            screenshotJpegBase64 = screenshot,
+        )
+        return try {
+            CustomApiClient.complete(config, body, activeConnection = activeConnection)
+        } catch (e: CustomApiClient.ApiStatus) {
+            if (screenshot != null && !forceWatchRefresh && CustomAgentProtocol.shouldRetryWithoutVision(e.code, e.detail)) {
+                visionSupported = false
+                main.post { if (!closed) owner.announce("Text UI watch mode") }
+                val textOnly = CustomAgentProtocol.buildWatchRequest(
+                    config = config,
+                    instruction = instruction,
+                    screenWidth = screen.width(),
+                    screenHeight = screen.height(),
+                    foregroundApp = snapshot.appLabel,
+                    foregroundPackage = snapshot.packageName,
+                    compactUiTree = snapshot.formatted,
+                    recentNotes = recentNotes,
+                    screenshotJpegBase64 = null,
+                )
+                CustomApiClient.complete(config, textOnly, activeConnection = activeConnection)
+            } else {
+                throw e
+            }
         }
     }
 

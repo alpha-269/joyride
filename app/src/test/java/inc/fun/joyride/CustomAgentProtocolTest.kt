@@ -157,4 +157,75 @@ class CustomAgentProtocolTest {
         assertFalse(CustomAgentProtocol.isStopPhrase("Open Spotify and play music"))
         assertFalse(CustomAgentProtocol.isStopPhrase(""))
     }
+
+    @Test fun watchModeRequestFingerprintAndResponseParsing() {
+        val cfg = CustomApiConfig(
+            baseUrl = "https://openrouter.ai/api/v1",
+            apiKey = "sk-or-test",
+            modelSlug = "google/gemini-2.5-flash",
+            thinkingEnabled = false,
+            visionEnabled = true,
+        )
+        val req = CustomAgentProtocol.buildWatchRequest(
+            config = cfg,
+            instruction = "Narrate important changes",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            foregroundApp = "Timer",
+            foregroundPackage = "com.android.deskclock",
+            compactUiTree = "[1] text=\"00:10\"",
+            recentNotes = listOf("Timer started at 00:15"),
+            screenshotJpegBase64 = "ZmFrZQ==",
+        )
+        assertEquals("google/gemini-2.5-flash", req.getString("model"))
+        assertEquals(4, req.getJSONArray("messages").length()) // system + recent pair + current user
+        assertFalse(req.getJSONObject("reasoning").getBoolean("enabled"))
+
+        val fp1 = CustomAgentProtocol.computeFingerprint("pkg", "[1] text=\"A\"", "img1")
+        val fp2 = CustomAgentProtocol.computeFingerprint("pkg", "[1] text=\"A\"", "img1")
+        val fp3 = CustomAgentProtocol.computeFingerprint("pkg", "[1] text=\"B\"", "img1")
+        val fp4 = CustomAgentProtocol.computeFingerprint("pkg", "[1] text=\"A\"", "img2")
+        assertEquals(fp1, fp2)
+        assertNotEquals(fp1, fp3)
+        assertNotEquals(fp1, fp4)
+
+        val changedJson = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject().put(
+                    "message",
+                    JSONObject().put("content", "<think>check</think>{\"changed\":true,\"say\":\"Download completed\"}"),
+                ),
+            ),
+        ).toString()
+        val obs1 = CustomAgentProtocol.parseWatchResponse(changedJson)
+        assertTrue(obs1.changed)
+        assertEquals("Download completed", obs1.say)
+
+        val unchangedJson = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject().put(
+                    "message",
+                    JSONObject().put("content", "{\"changed\":false,\"say\":\"\"}"),
+                ),
+            ),
+        ).toString()
+        val obs2 = CustomAgentProtocol.parseWatchResponse(unchangedJson)
+        assertFalse(obs2.changed)
+        assertEquals("", obs2.say)
+
+        val plainText = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject().put(
+                    "message",
+                    JSONObject().put("content", "Battery reached 20 percent."),
+                ),
+            ),
+        ).toString()
+        val obs3 = CustomAgentProtocol.parseWatchResponse(plainText)
+        assertTrue(obs3.changed)
+        assertEquals("Battery reached 20 percent.", obs3.say)
+    }
 }

@@ -275,6 +275,7 @@ internal object CustomApiDialog {
     fun showTaskPromptDialog(
         context: Context,
         configSummary: String,
+        watch: Boolean = false,
         onStartSpeech: ((EditText) -> Unit)?,
         onSubmit: (String) -> Unit,
         onCancel: () -> Unit,
@@ -294,7 +295,7 @@ internal object CustomApiDialog {
         val input = styledInput(
             context,
             "",
-            context.getString(R.string.ask_joy_hint),
+            context.getString(if (watch) R.string.watch_hint else R.string.ask_joy_hint),
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
         ).apply {
             minLines = 2
@@ -312,9 +313,9 @@ internal object CustomApiDialog {
         layout.addView(errorLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(6) })
 
         val builder = AlertDialog.Builder(context)
-            .setTitle(R.string.ask_joy_title)
+            .setTitle(if (watch) R.string.watch_title else R.string.ask_joy_title)
             .setView(layout)
-            .setPositiveButton(R.string.run_task, null)
+            .setPositiveButton(if (watch) R.string.start_watch else R.string.run_task, null)
             .setNegativeButton(android.R.string.cancel) { _, _ -> onCancel() }
 
         val speechAvailable = onStartSpeech != null &&
@@ -328,7 +329,7 @@ internal object CustomApiDialog {
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val prompt = input.text.toString().trim()
-                if (prompt.isEmpty()) {
+                if (!watch && prompt.isEmpty()) {
                     errorLabel.visibility = View.VISIBLE
                     errorLabel.text = "Type or dictate a task for Joy."
                     return@setOnClickListener

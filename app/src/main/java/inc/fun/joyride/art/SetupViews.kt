@@ -439,15 +439,21 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
     private val footer = LinearLayout(context)
     private val status = context.label("").apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
     private var typeAction: (() -> Unit)? = null
+    private var watchAction: (() -> Unit)? = null
     private val voiceModeBtn = context.pill(context.getString(R.string.mode_voice), primary = true) { start() }.apply {
         minimumHeight = context.dp(44)
         textSize = 15f
-        setPadding(context.dp(20), context.dp(8), context.dp(20), context.dp(8))
+        setPadding(context.dp(18), context.dp(8), context.dp(18), context.dp(8))
     }
     private val typeModeBtn = context.pill(context.getString(R.string.mode_type), primary = false) { typeAction?.invoke() }.apply {
         minimumHeight = context.dp(44)
         textSize = 15f
-        setPadding(context.dp(20), context.dp(8), context.dp(20), context.dp(8))
+        setPadding(context.dp(18), context.dp(8), context.dp(18), context.dp(8))
+    }
+    private val watchModeBtn = context.pill(context.getString(R.string.mode_watch), primary = false) { watchAction?.invoke() }.apply {
+        minimumHeight = context.dp(44)
+        textSize = 15f
+        setPadding(context.dp(18), context.dp(8), context.dp(18), context.dp(8))
     }
     private val modeRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -455,7 +461,10 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         visibility = GONE
         addView(voiceModeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         addView(typeModeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-            marginStart = context.dp(10)
+            marginStart = context.dp(8)
+        })
+        addView(watchModeBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            marginStart = context.dp(8)
         })
     }
     private val menu = ImageButton(context).apply {
@@ -576,6 +585,7 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         message: String,
         addWidget: (() -> Unit)? = null,
         onType: (() -> Unit)? = null,
+        onWatch: (() -> Unit)? = null,
     ) {
         access?.let {
             removeView(it)
@@ -589,9 +599,13 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         button.isLongClickable = !live && !pending
         menu.visibility = if (live || pending) INVISIBLE else VISIBLE
         typeAction = onType
-        modeRow.visibility = if (!live && !pending && onType != null) VISIBLE else GONE
+        watchAction = onWatch
+        modeRow.visibility = if (!live && !pending && (onType != null || onWatch != null)) VISIBLE else GONE
         voiceModeBtn.isEnabled = !live && !pending
+        typeModeBtn.visibility = if (onType != null) VISIBLE else GONE
         typeModeBtn.isEnabled = !live && !pending
+        watchModeBtn.visibility = if (onWatch != null) VISIBLE else GONE
+        watchModeBtn.isEnabled = !live && !pending
         if (addWidget != null && !live && !pending && message.isEmpty()) {
             status.setText(R.string.add_widget)
             status.setTextColor(0xff67b3ff.toInt())

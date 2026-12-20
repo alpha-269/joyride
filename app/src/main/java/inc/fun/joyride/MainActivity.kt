@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
     private var pendingTask = ""
+    private var pendingWatch = false
     private var speechTarget: EditText? = null
 
     override fun onCreate(state: Bundle?) {
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
         awaitingLogin = state?.getBoolean("awaitingLogin") ?: signing
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
         pendingTask = state?.getString("pendingTask").orEmpty()
+        pendingWatch = state?.getBoolean("pendingWatch") == true
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
         pendingStart = state?.getBoolean("pendingStart") == true
         accessDenied = state?.getBoolean("accessDenied") == true
@@ -116,6 +118,7 @@ class MainActivity : ComponentActivity() {
         out.putBoolean("widgetStart", widgetStart)
         out.putBoolean("pendingStart", pendingStart)
         out.putString("pendingTask", pendingTask)
+        out.putBoolean("pendingWatch", pendingWatch)
         out.putLong("controlsDeadline", controlsWait.deadline)
     }
 
@@ -254,7 +257,10 @@ class MainActivity : ComponentActivity() {
                     message = status,
                     addWidget = if (offerWidget) ::addWidget else null,
                     onType = if (!live && !pendingStart && customConfig != null) {
-                        { askTaskAndStart(customConfig.summaryLabel()) }
+                        { askTaskAndStart(customConfig.summaryLabel(), watch = false) }
+                    } else null,
+                    onWatch = if (!live && !pendingStart && customConfig != null) {
+                        { askTaskAndStart(customConfig.summaryLabel(), watch = true) }
                     } else null,
                 )
             }
@@ -466,7 +472,11 @@ class MainActivity : ComponentActivity() {
         val custom = login.activeCustomConfigOrNull()
         if (custom != null) {
             options.menu.add(R.string.type_task_option).setOnMenuItemClickListener {
-                askTaskAndStart(custom.summaryLabel())
+                askTaskAndStart(custom.summaryLabel(), watch = false)
+                true
+            }
+            options.menu.add(R.string.watch_option).setOnMenuItemClickListener {
+                askTaskAndStart(custom.summaryLabel(), watch = true)
                 true
             }
         }
@@ -481,6 +491,7 @@ class MainActivity : ComponentActivity() {
             accessDenied = false
             awaitingLogin = false
             pendingTask = ""
+            pendingWatch = false
             login.signOut()
             setup.edit().remove("finished").apply()
             message = ""
@@ -492,21 +503,23 @@ class MainActivity : ComponentActivity() {
         options.show()
     }
 
-    private fun askTaskAndStart(configSummary: String) {
+    private fun askTaskAndStart(configSummary: String, watch: Boolean) {
         if (live || pendingStart || signing) return
         dialog?.dismiss()
         val (promptDialog, input) = CustomApiDialog.showTaskPromptDialog(
             context = this,
             configSummary = configSummary,
+            watch = watch,
             onStartSpeech = { targetInput ->
                 speechTarget = targetInput
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    .putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.ask_joy_title))
+                    .putExtra(RecognizerIntent.EXTRA_PROMPT, getString(if (watch) R.string.watch_title else R.string.ask_joy_title))
                 runCatching { startActivityForResult(intent, SPEECH) }
             },
             onSubmit = { task ->
                 pendingTask = task
+                pendingWatch = watch
                 offerWidget = false
                 message = ""
                 pendingStart = true
@@ -515,6 +528,7 @@ class MainActivity : ComponentActivity() {
             },
             onCancel = {
                 pendingTask = ""
+                pendingWatch = false
                 speechTarget = null
             },
         )
@@ -527,6 +541,7 @@ class MainActivity : ComponentActivity() {
         offerWidget = false
         message = ""
         pendingTask = ""
+        pendingWatch = false
         if (!login.signedIn) return show(Page.SIGN_IN)
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
@@ -534,7 +549,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVoicePermissions() {
-        if (pendingTask.isNotBlank() && login.usingCustomApi) {
+        if ((pendingWatch || pendingTask.isNotBlank()) && login.usingCustomApi) {
             share()
             return
         }
@@ -581,11 +596,15 @@ class MainActivity : ComponentActivity() {
         if (code != SCREEN || !pendingStart) return
         pendingStart = false
         val task = pendingTask
+        val watch = pendingWatch
         pendingTask = ""
+        pendingWatch = false
         if (result == RESULT_OK && data != null && login.signedIn && !live) {
             if (!connected) message = getString(R.string.controls_timeout)
             else startForegroundService(Intent(this, SkydiveForeground::class.java)
-                .putExtra("projection", data).putExtra("task", task))
+                .putExtra("projection", data)
+                .putExtra("task", task)
+                .putExtra("watch", watch))
         }
         refresh()
     }

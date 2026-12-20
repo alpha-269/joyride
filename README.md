@@ -13,7 +13,7 @@ https://github.com/user-attachments/assets/b813320c-8d24-4f45-96f4-c1636f3f0c61
 1. Unpack the Joyride package.
 2. Sign in with ChatGPT, **or** tap **Use Custom API / OpenRouter** to enter your own Base URL (for example `https://openrouter.ai/api/v1`), API key, typed model slug (for example `anthropic/claude-sonnet-4` or `deepseek/deepseek-r1`), OpenRouter Thinking / reasoning effort (`Low` / `Medium` / `High` / `Max`), and screenshot toggle.
 3. Tap **Enable app access**, then turn on [**Joyride Controls**](docs/controls.jpg) in Android’s Accessibility settings.
-4. Tap **Start** (or **Voice**) to speak hands-free, or tap **Type** right below **Start** to type a task (edit settings anytime via **••• → Custom API & Model**).
+4. Tap **Start** (or **Voice**) to speak hands-free, tap **Type** to type a task, or tap **Watch** for continuous read-only screen commentary that stays active until you tap **Stop** (edit settings anytime via **••• → Custom API & Model**).
 
 To launch from Quick Settings, open the **•••** menu, choose **Add to Quick Settings**, and confirm. Tap the Joyride tile to start a session. When it shows **Active**, tap it again to stop sharing.
 

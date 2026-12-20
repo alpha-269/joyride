@@ -60,8 +60,13 @@
     <string name="save_action">Save</string>
     <string name="use_chatgpt">Use ChatGPT</string>
     <string name="type_task_option">Type a task…</string>
+    <string name="watch_option">Continuous Watch…</string>
     <string name="mode_voice">Voice</string>
     <string name="mode_type">Type</string>
+    <string name="mode_watch">Watch</string>
+    <string name="watch_title">Continuous Watch</string>
+    <string name="watch_hint">What should Joy watch for? (optional)</string>
+    <string name="start_watch">Watch</string>
     <string name="overlay_interrupt">Interrupt</string>
     <string name="overlay_stop">Stop</string>
     <string name="listening_followup">Anything else?</string>
